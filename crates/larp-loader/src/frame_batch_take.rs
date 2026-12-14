@@ -185,9 +185,14 @@ mod tests {
         assert!(!recover_within(base, &fault, &mut ctx, most));
         assert_ne!(ctx.Rip, (base + RETEST_RVA) as u64);
 
-        // Another breakpoint, another test's `rax`, another `rsi`.
+        // A context free from here on, so each of these is refused by its
+        // own check and not by the empty pool: another breakpoint, another
+        // test's `rax`, another `rsi`.
+        pool[FREE_HEAD / SLOT] = 0x1234;
+        assert_eq!(pool[FREE_HEAD / SLOT], 0x1234);
         let at = fault.ExceptionAddress;
         fault.ExceptionAddress = (base + BREAK_RVA - 1) as *mut _;
+        ctx.Rip = 0;
         assert!(!recover_within(base, &fault, &mut ctx, most));
         fault.ExceptionAddress = at;
         ctx.Rax = 0x1234;
@@ -196,11 +201,10 @@ mod tests {
         ctx.Rsi = 0;
         assert!(!recover_within(base, &fault, &mut ctx, most));
         ctx.Rsi = EMPTY_RSI;
+        assert_eq!(ctx.Rip, 0, "a refused breakpoint leaves the context alone");
 
-        // A context free: the take goes back to its own test, whether the
-        // system reports the breakpoint at the int3 or just past it.
-        pool[FREE_HEAD / SLOT] = 0x1234;
-        assert_eq!(pool[FREE_HEAD / SLOT], 0x1234);
+        // The take goes back to its own test, whether the system reports the
+        // breakpoint at the int3 or just past it.
         for at in [BREAK_RVA, BREAK_RVA + 1] {
             fault.ExceptionAddress = (base + at) as *mut _;
             ctx.Rip = 0;

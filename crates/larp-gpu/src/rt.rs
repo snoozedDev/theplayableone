@@ -3478,6 +3478,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             copy_positions.then_some(&ready.copies._pool),
         );
         let pre_barriers = pre_targets.map(pool_uav_barrier);
+        structure_copy_wait(l, crate::barriers::Wait::StructureCopyBefore);
         // SAFETY: an open list; both structures (and the process-lifetime positions pool)
         // live while the list holds them.
         l.flush_pending_barriers();
@@ -3511,6 +3512,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
                 l4.ResourceBarrier(&[pool_uav_barrier(&resource)]);
             }
         }
+        structure_copy_wait(l, crate::barriers::Wait::StructureCopyAfter);
         recording.attach(l);
         if let Some(n) = compact {
             C[C_COMPACTED].fetch_add(1, Ordering::Relaxed);
@@ -5534,6 +5536,19 @@ fn scoped_uav_barriers<'a>(resources: impl IntoIterator<Item = &'a ID3D12Resourc
         }
     }
     barriers
+}
+
+/// Records the wait `wait` on one side of a structure copy, under Wine only.
+/// vkd3d-proton turns the UAV barriers around the copy into a barrier on the
+/// build and trace stages. The Vulkan spec allows that, but on NVIDIA's
+/// driver it did not hold the copy back: loads that compact many structures
+/// faulted the card (an MMU fault at an address never mapped) until a barrier
+/// named the copy stage. On Windows the UAV barriers are enough, and nothing
+/// is recorded.
+fn structure_copy_wait(l: &HostList, wait: crate::barriers::Wait) {
+    if crate::host::on_wine() {
+        crate::barriers::wait(l, wait);
+    }
 }
 
 /// [`scoped_uav_barriers`], or the single global UAV barrier when no

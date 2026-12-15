@@ -12,7 +12,7 @@
 //! test, which reloads the pool, once a context is free again; when none comes
 //! back within [`WAIT_MOST`], the breakpoint goes on as it did.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{EXCEPTION_BREAKPOINT, GetLastError, SetLastError};
@@ -118,11 +118,36 @@ fn recover_within(
     {
         return false;
     }
-    // The wait and the reads run between any two of the title's instructions,
-    // so the thread's last error is put back as it was before the take resumes.
+    // The wait, the reads and the log lines run between any two of the title's
+    // instructions, so the thread's last error is put back as it was before the
+    // take resumes: after the log lines, since a log sink that writes a file can
+    // set a last error while emitting.
     // SAFETY: plain read and write of the calling thread's own value.
     let last = unsafe { GetLastError() };
+    let started = Instant::now();
     let free = wait_for_free(base, most);
+    let waited = started.elapsed();
+    // The batch's kind is still in r8 (the take's third argument).
+    let kind = ctx.R8 as u32;
+    if free {
+        let us = u64::try_from(waited.as_micros()).unwrap_or(u64::MAX);
+        let longest = LONGEST_US.fetch_max(us, Ordering::Relaxed).max(us);
+        let n = CAUGHT.fetch_add(1, Ordering::Relaxed) + 1;
+        if said(n) {
+            tracing::info!(
+                "frame batch pool: a take (kind {kind:#x}) found it empty; a context came back after {} ms and the \
+                 take goes on, where the title would break ({n} so far, the longest wait {} ms)",
+                waited.as_millis(),
+                longest / 1000
+            );
+        }
+    } else {
+        tracing::error!(
+            "frame batch pool: a take (kind {kind:#x}) found it empty and no context came back in {} ms; the title \
+             breaks",
+            most.as_millis()
+        );
+    }
     // SAFETY: as above.
     unsafe { SetLastError(last) };
     if !free {
@@ -130,6 +155,16 @@ fn recover_within(
     }
     ctx.Rip = (base + RETEST_RVA) as u64;
     true
+}
+
+/// Empty takes recovered so far, and the longest wait among them.
+static CAUGHT: AtomicU64 = AtomicU64::new(0);
+static LONGEST_US: AtomicU64 = AtomicU64::new(0);
+
+/// Whether the `n`th recovered take (from 1) is logged: the first few, then
+/// one in a hundred.
+fn said(n: u64) -> bool {
+    n <= 8 || n.is_multiple_of(100)
 }
 
 fn wait_for_free(base: usize, most: Duration) -> bool {
@@ -150,6 +185,33 @@ mod tests {
     use super::*;
 
     const SLOT: usize = size_of::<u64>();
+
+    /// A log sink that sets the thread's last error while it emits, as one
+    /// writing a file can, so a restore made before the log lines leaves this
+    /// value instead of the one the test seeded.
+    struct Clobbering;
+
+    impl tracing::Subscriber for Clobbering {
+        fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+        fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+        fn event(&self, _event: &tracing::Event<'_>) {
+            // SAFETY: this thread's own last error.
+            unsafe { SetLastError(0xdead_beef) };
+        }
+        fn enter(&self, _span: &tracing::span::Id) {}
+        fn exit(&self, _span: &tracing::span::Id) {}
+    }
+
+    /// `f` with [`Clobbering`] as this thread's log sink.
+    fn clobbering<T>(f: impl FnOnce() -> T) -> T {
+        tracing::subscriber::with_default(Clobbering, f)
+    }
 
     #[test]
     fn recovers_only_the_empty_frame_batch_take() {
@@ -181,8 +243,12 @@ mod tests {
 
         let most = Duration::from_millis(2);
 
-        // A pool with no free context waits, then lets the breakpoint go on.
-        assert!(!recover_within(base, &fault, &mut ctx, most));
+        // A pool with no free context waits, then lets the breakpoint go on,
+        // with the thread's last error as the title left it.
+        // SAFETY: plain writes and reads of this thread's own value.
+        unsafe { SetLastError(0x1234_5678) };
+        assert!(!clobbering(|| recover_within(base, &fault, &mut ctx, most)));
+        assert_eq!(unsafe { GetLastError() }, 0x1234_5678);
         assert_ne!(ctx.Rip, (base + RETEST_RVA) as u64);
 
         // A context free from here on, so each of these is refused by its
@@ -208,12 +274,21 @@ mod tests {
         for at in [BREAK_RVA, BREAK_RVA + 1] {
             fault.ExceptionAddress = (base + at) as *mut _;
             ctx.Rip = 0;
-            assert!(recover_within(base, &fault, &mut ctx, most));
+            // SAFETY: plain writes and reads of this thread's own value.
+            unsafe { SetLastError(0x8765_4321) };
+            assert!(clobbering(|| recover_within(base, &fault, &mut ctx, most)));
+            assert_eq!(unsafe { GetLastError() }, 0x8765_4321);
             assert_eq!(ctx.Rip, (base + RETEST_RVA) as u64);
         }
 
         // A different image disables it again.
         assert!(!enable_frame_batch_take("other image", base));
         assert!(!recover(&fault, &mut ctx));
+    }
+
+    #[test]
+    fn the_first_takes_are_logged_then_one_in_a_hundred() {
+        let logged: Vec<u64> = (1..=300).filter(|&n| said(n)).collect();
+        assert_eq!(logged, [1, 2, 3, 4, 5, 6, 7, 8, 100, 200, 300]);
     }
 }

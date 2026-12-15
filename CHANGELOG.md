@@ -2,6 +2,10 @@
 
 The entries through 0.7.3 describe releases of [VODKA](https://github.com/skuza-oss/vodka), the upstream project for theplayableone.
 
+## Unreleased
+
+- Under Wine and Proton, keep a view of physical pages closed until its section is mapped, so threads using neighbouring pages no longer read zeros or lose writes during a remap. Adapted from [jfm1894's LarpCity fix](https://github.com/larpcity/larp/pull/6330) and [TimxSan's VODKA port](https://github.com/skuza-oss/vodka/pull/1980).
+
 ## 0.7.3 - Zero-rebuild RTX 40 tile fix, all-RTX DLSS 5, streaming & CPU pacing, unified Linux launcher
 
 **Upgrading from v0.7.2?** Keep your existing shader cache — v0.7.3 preserves all v0.7.2 CPU shader translations and cached pipelines with **zero full shader rebuild** (only the two guarded NVIDIA sun-tile compute pipelines compile once in milliseconds and stay cached).

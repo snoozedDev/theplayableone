@@ -257,6 +257,7 @@ impl Front {
         self.closed = false;
         self.submitted = false;
         self.retain(pipeline);
+        crate::pipeline::ahead(pipeline);
         self.put(RESET, &[pipeline as u64]);
     }
 
@@ -1940,6 +1941,16 @@ fn record(handle: u64) -> [u64; RECORD] {
 // ---------------------------------------------------------------------------
 // The methods that write their calls down.
 
+/// Its pipeline is asked for now, not when the translation gets to its first
+/// draw: that waits for one pipeline at a time.
+extern "system" fn bind_pipeline(this: This, pipeline: This) {
+    let f = front(this);
+    if !f.closed && f.recording.is_some() {
+        crate::pipeline::ahead(pipeline);
+    }
+    set_pipeline(this, pipeline);
+}
+
 extern "system" fn list_close(this: This) -> HRESULT {
     front(this).close();
     S_OK
@@ -2439,7 +2450,7 @@ const MINE: [(usize, *const ()); 56] = [
     (22, scissors as *const ()),
     (23, blend_factor as *const ()),
     (24, stencil_ref as *const ()),
-    (25, set_pipeline as *const ()),
+    (25, bind_pipeline as *const ()),
     (26, barrier as *const ()),
     (28, begin_query as *const ()),
     (29, end_query as *const ()),
@@ -3343,8 +3354,10 @@ mod upload_tests {
         list.thin.retain(dummy);
         assert!(list.thin.refs.is_empty());
 
-        // Begin a recording and bind `dummy` as pipeline.
-        list.thin.begin(0, dummy);
+        // Begin a recording and write down a bind of `dummy` (not a pipeline:
+        // `begin` and `bind_pipeline` would look into it).
+        list.thin.begin(0, std::ptr::null());
+        super::set_pipeline(this, dummy);
         // Repeated consecutive bind is deduplicated (still 1 retained ref).
         super::set_pipeline(this, dummy);
         assert_eq!(list.thin.refs.len(), 1);
@@ -3356,6 +3369,59 @@ mod upload_tests {
         // Leaving/dropping the recording must release the pinned ref and free `Dummy`.
         list.thin.leave();
         assert!(dropped.load(Ordering::SeqCst), "pinned COM object must be released when recording ends");
+    }
+
+    /// A draw stops the list's translation until its pipeline is made. The
+    /// pipelines bound after it must be with the workers by then, or a frame
+    /// that meets many new ones makes them one at a time.
+    #[test]
+    fn a_recorded_list_has_every_pipeline_it_will_wait_for_made_at_once() {
+        use crate::pipeline::testing::{Worker, pipeline_of, release_pipeline, unmade};
+        use std::sync::Arc;
+
+        let worker = Worker::start();
+        let first = unmade("vertex", "recorded_reset", false);
+        let second = unmade("vertex", "recorded_bind", false);
+        let dispatch = unmade("compute", "recorded_dispatch", false);
+        // No draw waits for these two: geometry is left out until it is made, and
+        // the ray-tracing builder never runs.
+        let geometry = unmade("vertex", "recorded_geometry", true);
+        let builder = unmade("compute", "recorded_builder", false);
+        let closed = unmade("vertex", "recorded_after_close", false);
+        let bound: Vec<This> = [&first, &geometry, &builder, &second, &dispatch, &second]
+            .into_iter()
+            .map(|p| pipeline_of(p, Arc::ptr_eq(p, &builder)))
+            .collect();
+
+        let mut list = closed_list();
+        let this: This = (&raw mut *list).cast_const().cast();
+        let allocator: This = std::ptr::NonNull::<u64>::dangling().as_ptr().cast_const().cast();
+        assert_eq!(super::list_reset(this, allocator, bound[0]), crate::object::S_OK);
+        for &pipeline in &bound[1..] {
+            super::bind_pipeline(this, pipeline);
+        }
+        // Nothing is translated yet, and no pipeline is finished while the
+        // next is taken.
+        let taken: Vec<_> = std::iter::from_fn(|| worker.take()).collect();
+        assert_eq!(taken.len(), 3, "each once, and only those a draw or dispatch waits for");
+        assert!(Arc::ptr_eq(&taken[0], &first));
+        assert!(Arc::ptr_eq(&taken[1], &second));
+        assert!(Arc::ptr_eq(&taken[2], &dispatch));
+        for p in &taken {
+            worker.finish(p);
+        }
+
+        // Binding one that is made asks for nothing, nor does a closed list.
+        super::bind_pipeline(this, bound[0]);
+        list.thin.closed = true;
+        let late = pipeline_of(&closed, false);
+        super::bind_pipeline(this, late);
+        assert!(worker.take().is_none());
+
+        list.thin.leave();
+        for pipeline in bound.into_iter().chain([late]) {
+            release_pipeline(pipeline);
+        }
     }
 
     #[test]

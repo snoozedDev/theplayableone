@@ -5,6 +5,7 @@ The entries through 0.7.3 describe releases of [VODKA](https://github.com/skuza-
 ## Unreleased
 
 - Under Wine and Proton, keep a view of physical pages closed until its section is mapped, so threads using neighbouring pages no longer read zeros or lose writes during a remap. Adapted from [jfm1894's LarpCity fix](https://github.com/larpcity/larp/pull/6330) and [TimxSan's VODKA port](https://github.com/skuza-oss/vodka/pull/1980).
+- With deferred lists, start making a pipeline when a list binds it rather than at its first draw, if that draw would wait for it. New pipelines met in one frame are made several at a time instead of one after another.
 
 ## 0.7.3 - Zero-rebuild RTX 40 tile fix, all-RTX DLSS 5, streaming & CPU pacing, unified Linux launcher
 

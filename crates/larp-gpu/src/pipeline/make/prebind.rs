@@ -1,7 +1,6 @@
 //! Optional CPU-side startup experiment. Record just SetPipelineState on a
 //! private direct list. Nothing here is submitted or shared with gameplay.
 
-use std::sync::atomic::Ordering;
 use std::sync::{LazyLock, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -21,7 +20,7 @@ pub(super) fn enabled() -> bool {
 }
 
 fn eligible(pending: &Pending) -> bool {
-    startup_active() && pending.asked.load(Ordering::Relaxed) == u64::MAX
+    startup_active() && !pending.wanted()
 }
 
 // Drop the list before its allocator. Only successfully closed lists go

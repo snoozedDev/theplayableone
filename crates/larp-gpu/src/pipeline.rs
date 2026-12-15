@@ -963,6 +963,18 @@ pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
     make::ready(&pipeline(this).host)
 }
 
+/// A list being written down binds `this`: has its host pipeline made now if
+/// a draw would wait for it ([`make::ahead`]).
+pub(crate) fn ahead(this: This) {
+    if this.is_null() {
+        return;
+    }
+    let p = pipeline(this);
+    if !p.builder {
+        make::ahead(&p.host);
+    }
+}
+
 /// Non-blocking peek of a title pipeline's host pipeline for read-only draw
 /// probes so they never queue or trigger a pipeline wait before `prepare`.
 pub(crate) fn peek_host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
@@ -1305,6 +1317,32 @@ pub(crate) mod host;
 pub(crate) mod samplers;
 mod make;
 mod manifest;
+
+#[cfg(test)]
+pub(crate) mod testing {
+    use super::*;
+    pub(crate) use super::make::testing::*;
+
+    /// A title pipeline with `host`, with one reference.
+    pub(crate) fn pipeline_of(host: &Arc<make::Pending>, builder: bool) -> This {
+        let pipeline = Box::into_raw(Box::new(Pipeline {
+            object: Object::new(&FUNCTIONS),
+            packet: [0; 8],
+            shaders: Vec::new(),
+            bound: std::sync::atomic::AtomicBool::new(false),
+            host: host.clone(),
+            quad: OnceLock::new(),
+            builder,
+        }));
+        let this: This = pipeline.cast_const().cast();
+        object::add_ref(this);
+        this
+    }
+
+    pub(crate) fn release_pipeline(this: This) {
+        release(this);
+    }
+}
 
 pub use host::compiler_guard::with_offline_shader;
 

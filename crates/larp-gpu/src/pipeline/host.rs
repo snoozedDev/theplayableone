@@ -101,6 +101,17 @@ impl Default for GraphicsState {
 }
 
 impl GraphicsState {
+    #[cfg(test)]
+    pub(crate) fn for_test(depth_tested: bool) -> Self {
+        let mut state = Self::default();
+        state.depth.DepthEnable = depth_tested.into();
+        if depth_tested {
+            state.depth_format = DXGI_FORMAT_D32_FLOAT;
+            state.targets.NumRenderTargets = 1;
+        }
+        state
+    }
+
     /// Whether this pipeline draws depth-tested color world geometry that is
     /// safe to compile asynchronously on background workers while skipping
     /// draws for 1–2 frames. Depth-only passes (`NumRenderTargets == 0`, e.g.

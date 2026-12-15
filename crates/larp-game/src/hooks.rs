@@ -1005,6 +1005,11 @@ pub struct ViewItems {
 /// valid once `frameheap_init_layout` has run.
 #[derive(Debug, Clone, Copy)]
 pub struct FrameHeapGlobals {
+    /// The byte `frameheap_init_layout` sets to 1 once it has written the
+    /// heaps' addresses and sizes below; nothing clears it. A size is
+    /// stored some milliseconds before its heap can be taken from, so only
+    /// this byte says that the heaps can be used.
+    pub ready: usize,
     /// `g_frameheap_base`: per heap (index 0 to 5) the current buffer's
     /// base, eight bytes; written only by plain stores (the flip, the
     /// layout).
@@ -1904,6 +1909,7 @@ const HOOKS: &[Hooks] = &[Hooks {
             pool_generations_at: 0x28,
         },
         frame_heaps: FrameHeapGlobals {
+            ready: 0x77A_E1C0,
             base: 0x77A_E310,
             state: 0x77A_E340,
             buffers: 0x77A_E1D0,

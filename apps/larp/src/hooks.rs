@@ -1452,6 +1452,57 @@ thread_local! {
     /// may bind another block).
     static GLOBAL_TABLE_INSIDE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
+/// Where the title's byte is that says its frame heaps can be used
+/// (`larp_game::hooks::FrameHeapGlobals::ready`); 0 when there is nothing
+/// to wait for: not known for this build, seen set, or given up on.
+static FRAME_HEAPS_READY: AtomicUsize = AtomicUsize::new(0);
+/// How long a bind waits for the frame heaps. They follow the first bind by
+/// 0.6 to 2 s on the PC this was measured on. The title's watchdog ends the
+/// process after 30 s in which no thread of the title advances, so a wait
+/// that cannot succeed has to end before that.
+const FRAME_HEAPS_LIMIT: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// Waits until `flag` is not 0, for `limit` at most; whether it is.
+fn set_within(flag: &std::sync::atomic::AtomicU8, limit: std::time::Duration) -> bool {
+    let start = std::time::Instant::now();
+    while flag.load(Ordering::Acquire) == 0 {
+        if start.elapsed() >= limit {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    true
+}
+
+/// Holds a bind until the title's frame heaps can be used. At a start the
+/// render thread binds a table for the loading screen a second or two
+/// before the main thread has laid the heaps out. If the thread's constants
+/// are marked changed by then, the bind takes memory for them from a heap
+/// whose size is still 0, and the title stops at a breakpoint of its own.
+/// Call with no lock held: the main thread runs on meanwhile.
+fn wait_for_frame_heaps() {
+    let at = FRAME_HEAPS_READY.load(Ordering::Relaxed);
+    if at == 0 {
+        return;
+    }
+    let start = std::time::Instant::now();
+    // SAFETY: a byte of the title's image, which stays mapped; the title
+    // only stores 1 there.
+    let ready = set_within(unsafe { &*(at as *const std::sync::atomic::AtomicU8) }, FRAME_HEAPS_LIMIT);
+    // Settled either way: the first thread here says so, later binds go by.
+    if FRAME_HEAPS_READY.swap(0, Ordering::Relaxed) == 0 {
+        return;
+    }
+    let waited = start.elapsed().as_millis();
+    if ready {
+        tracing::info!("global tables: first bind held {waited} ms, until the title's frame heaps were laid out");
+    } else {
+        tracing::warn!(
+            "global tables: the title's frame heaps are not laid out after {waited} ms; binding without them, which \
+             may crash the title"
+        );
+    }
+}
 
 /// In place of `desc_global_table_bind_gfx_q(context, block)` and
 /// `desc_global_table_bind_compute_q(context, block)`: the function, with
@@ -1480,6 +1531,7 @@ fn global_table_bound<const N: usize>(context: u64, block: u64) -> u64 {
     if written || GLOBAL_TABLE_INSIDE.get() {
         return original(context, block);
     }
+    wait_for_frame_heaps();
     let held = match GLOBAL_TABLE_LOCK.try_lock() {
         Ok(held) => held,
         Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
@@ -1519,13 +1571,18 @@ extern "system" fn global_table_bound_compute(context: u64, block: u64) -> u64 {
 /// Detours the two functions that bind a global block's shared table in
 /// the image at `base`, if it is a build we have them for, so that one
 /// thread rewrites a block's table in a frame and no other thread records
-/// from it meanwhile. Call before the title runs.
+/// from it meanwhile, and none is bound before the frame heaps are laid out
+/// ([`wait_for_frame_heaps`]). Call before the title runs.
 pub fn global_tables(blake3_hex: &str, base: usize) {
     const WITHOUT: &str = "threads that record may rewrite a shared table of views while another reads it";
-    let Some(tables) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.global_tables) else {
+    let hooks = larp_game::hooks::hooks(blake3_hex);
+    let Some(tables) = hooks.and_then(|h| h.global_tables) else {
         tracing::warn!("hook: none for this build (global tables): {WITHOUT}");
         return;
     };
+    if let Some(events) = hooks.and_then(|h| h.heap_events) {
+        FRAME_HEAPS_READY.store(base + events.frame_heaps.ready, Ordering::Relaxed);
+    }
     GLOBAL_TABLE_WRITTEN[0].store(base + tables.written, Ordering::Relaxed);
     GLOBAL_TABLE_WRITTEN[1].store(tables.blocks, Ordering::Relaxed);
     let binds = [
@@ -3299,5 +3356,43 @@ mod backbuffer_budget_tests {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod frame_heaps_tests {
+    use std::sync::atomic::{AtomicU8, Ordering};
+    use std::time::{Duration, Instant};
+
+    use super::set_within;
+
+    const LONG: Duration = Duration::from_secs(60);
+
+    #[test]
+    fn a_set_flag_needs_no_time() {
+        // No limit at all: the flag is read before the clock.
+        assert!(set_within(&AtomicU8::new(1), Duration::ZERO));
+    }
+
+    #[test]
+    fn a_wait_ends_when_the_flag_is_set() {
+        let flag = AtomicU8::new(0);
+        let start = Instant::now();
+        std::thread::scope(|s| {
+            let waiting = s.spawn(|| set_within(&flag, LONG));
+            std::thread::sleep(Duration::from_millis(50));
+            assert!(!waiting.is_finished());
+            flag.store(1, Ordering::Release);
+            assert!(waiting.join().unwrap());
+        });
+        assert!(start.elapsed() < LONG);
+    }
+
+    #[test]
+    fn a_wait_gives_up_at_its_limit() {
+        let limit = Duration::from_millis(20);
+        let start = Instant::now();
+        assert!(!set_within(&AtomicU8::new(0), limit));
+        assert!(start.elapsed() >= limit);
     }
 }

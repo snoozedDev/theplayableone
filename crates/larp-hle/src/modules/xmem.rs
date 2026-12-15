@@ -787,6 +787,43 @@ fn physical() -> MutexGuard<'static, Physical> {
     PHYSICAL.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Commits every page of the reserved section `handle` of `size` bytes,
+/// through a view of all of it that is taken away again.
+fn commit_reserved_section(handle: HANDLE, size: usize) -> std::io::Result<()> {
+    // SAFETY: the process's own pseudo handle.
+    let process = unsafe { GetCurrentProcess() };
+    // SAFETY: a view of our own section, where the system finds room.
+    let view = unsafe {
+        MapViewOfFile3(
+            handle,
+            process,
+            std::ptr::null(),
+            0,
+            size,
+            0,
+            PAGE_READWRITE,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if view.Value.is_null() {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: the view mapped above, whose address nothing else knows.
+    let committed = unsafe { VirtualAlloc(view.Value, size, MEM_COMMIT, PAGE_READWRITE) };
+    let result = if committed.is_null() {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
+    };
+    // SAFETY: as above, and it is not used after this.
+    if unsafe { UnmapViewOfFile2(process, view, 0) } == 0 {
+        let error = std::io::Error::last_os_error();
+        tracing::warn!(size, %error, "physical pages: could not release temporary view");
+    }
+    result
+}
+
 /// `count` is in and out (pages wanted, pages given); all or nothing here.
 pub extern "system" fn XMemAllocatePhysicalPages(
     flags: u64,
@@ -801,12 +838,21 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     let Some(size) = n.checked_mul(PAGE).filter(|&s| s > 0) else {
         return 0;
     };
-    // A pagefile-backed section of `size` bytes, committed whole. Under
-    // Wine it is a sparse file, free until touched; on Windows it is
-    // charged to the commit limit at once, and the title asks for 6.1 GiB
-    // at a time, which a busy host may not have (errors 1450, 1455): then a
-    // reserved section, its pages committed when first mapped or written
-    // (`commit`).
+    // A pagefile-backed section of `size` bytes, committed whole. On Windows
+    // it is charged to the commit limit at once, and the title asks for
+    // 6.1 GiB at a time, which a busy host may not have (errors 1450, 1455):
+    // then a reserved section, its pages committed when first mapped or
+    // written (`commit`).
+    //
+    // Under Wine it is a sparse file, free until touched, and is made
+    // reserved, then committed ([`commit_reserved_section`]). Wine maps a
+    // view of a section made committed in two steps: it opens the
+    // placeholder's own empty memory to reads and writes, then maps the
+    // section over it. In between a read gives zeros and a write is lost,
+    // with no fault for `larp_gpu::title_memory_remapping`'s handler to wait
+    // on. A view of a section made reserved stays closed until the section
+    // is there. The cost: Wine asks its server about such a view at every
+    // protection change or query.
     let make = |kind| {
         // SAFETY: plain section creation.
         unsafe {
@@ -821,9 +867,20 @@ pub extern "system" fn XMemAllocatePhysicalPages(
         }
     };
     let pool = n == ALIAS_POOL_PAGES.load(std::sync::atomic::Ordering::Relaxed);
-    let mut handle = if pool { make(SEC_RESERVE) } else { make(SEC_COMMIT) };
-    let whole = !pool && !handle.is_null();
-    if !whole && !pool {
+    let reserved = pool || larp_gpu::on_wine();
+    let mut handle = make(if reserved { SEC_RESERVE } else { SEC_COMMIT });
+    let whole = if pool || handle.is_null() {
+        false
+    } else if reserved {
+        commit_reserved_section(handle, size)
+            .inspect_err(|error| {
+                tracing::warn!(n, %error, "physical pages: committing reserved section on demand");
+            })
+            .is_ok()
+    } else {
+        true
+    };
+    if handle.is_null() && !reserved {
         let error = std::io::Error::last_os_error();
         tracing::warn!(
             n,
@@ -841,6 +898,7 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     }
     tracing::debug!(
         n,
+        whole,
         flags = format_args!("{flags:#x}"),
         "XMemAllocatePhysicalPages: allocated"
     );

@@ -31,6 +31,23 @@ struct Fixture {
     pages: [usize; PAGES],
 }
 
+impl Fixture {
+    fn allocate() -> Self {
+        let (base, _) = placeholders_cut(&[], &[], None);
+        let mut fixture = Self {
+            base,
+            pages: [0; PAGES],
+        };
+        let mut count = PAGES;
+        assert_eq!(
+            XMemAllocatePhysicalPages(0, &mut count, fixture.pages.as_mut_ptr()),
+            1
+        );
+        assert_eq!(count, PAGES);
+        fixture
+    }
+}
+
 impl Drop for Fixture {
     fn drop(&mut self) {
         // The scope has joined all workers, including on unwind. Unmap through
@@ -47,6 +64,44 @@ impl Drop for Fixture {
         let _ = placeholders_there(self.base);
         assert_eq!(unmapped, address);
         assert_eq!(freed, 1);
+    }
+}
+
+/// An allocation is committed before a view shows it, keeps its bytes when it
+/// is mapped again, and can be guarded read-only and made writable again.
+#[test]
+fn remapped_pages_retain_contents_and_accept_protection_changes() {
+    use windows_sys::Win32::System::Memory::{PAGE_READONLY, VirtualProtect};
+
+    let fixture = Fixture::allocate();
+    let address = fixture.base as *mut c_void;
+    for pass in 0..2 {
+        assert_eq!(
+            XMemMapPhysicalPages(address, PAGES, fixture.pages.as_ptr()),
+            address
+        );
+        let mut old = 0;
+        // SAFETY: queries, protection changes and accesses of our own view.
+        unsafe {
+            let mut info: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
+            let len = size_of::<MEMORY_BASIC_INFORMATION>();
+            assert_ne!(
+                VirtualQueryEx(GetCurrentProcess(), address, &mut info, len),
+                0
+            );
+            assert_eq!(info.State, MEM_COMMIT);
+            assert_eq!(info.RegionSize, PAGES * PAGE);
+            assert_ne!(VirtualProtect(address, PAGE, PAGE_READONLY, &mut old), 0);
+            assert_eq!(old, PAGE_READWRITE);
+            assert_eq!(address.cast::<u32>().read_volatile(), pass);
+            assert_ne!(VirtualProtect(address, PAGE, PAGE_READWRITE, &mut old), 0);
+            assert_eq!(old, PAGE_READONLY);
+            address.cast::<u32>().write_volatile(pass + 1);
+        }
+        assert_eq!(
+            XMemMapPhysicalPages(address, PAGES, std::ptr::null()),
+            address
+        );
     }
 }
 
@@ -165,14 +220,11 @@ fn exercise_remapping() {
     const ROUNDS: usize = 4000;
     const WORDS: usize = (PAGES - 2) * PAGE / size_of::<u64>();
 
-    let (base, _) = placeholders_cut(&[], &[], None);
-    let mut fixture = Fixture { base, pages: [0; PAGES] };
-    let mut count = PAGES;
-    assert_eq!(XMemAllocatePhysicalPages(0, &mut count, fixture.pages.as_mut_ptr()), 1);
-    assert_eq!(count, PAGES);
+    let fixture = Fixture::allocate();
+    let base = fixture.base;
     let pages = &fixture.pages;
     {
-        // Only a whole SEC_COMMIT allocation starts with every bit set.
+        // Only an allocation committed whole starts with every bit set.
         let table = physical();
         let section = &table.pages[&pages[0]].section;
         assert!(!section.4 && section.1[0].load(Acquire) == u64::MAX, "wrong section path");

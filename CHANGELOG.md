@@ -6,6 +6,7 @@ The entries through 0.7.3 describe releases of [VODKA](https://github.com/skuza-
 
 - Under Wine and Proton, keep a view of physical pages closed until its section is mapped, so threads using neighbouring pages no longer read zeros or lose writes during a remap. Adapted from [jfm1894's LarpCity fix](https://github.com/larpcity/larp/pull/6330) and [TimxSan's VODKA port](https://github.com/skuza-oss/vodka/pull/1980).
 - Hold the title's first shared-table bind until its frame heaps are laid out, which fixes an occasional crash (0x80000003) about five seconds after launch.
+- Make buffer views of 12-byte elements readable wherever they start. Shaders read zeros through half of those in the first 128 KiB of the fed graphics heap and of windows in the PC's memory, and through two in three anywhere in windows mapped in card memory. Extends [aqu1nex's VODKA](https://github.com/skuza-oss/vodka/pull/2256) [fixes](https://github.com/skuza-oss/vodka/pull/302) for the fed heap.
 
 ## 0.7.3 - Zero-rebuild RTX 40 tile fix, all-RTX DLSS 5, streaming & CPU pacing, unified Linux launcher
 

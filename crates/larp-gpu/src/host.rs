@@ -17147,20 +17147,21 @@ impl Host {
         }
     }
 
-    /// A buffer as [`Host::uav_buffer`]'s of `size` bytes (a multiple of
-    /// 64 KiB) placed over the whole of a heap of its own in the card's
-    /// memory, with the heap: the buffer's bytes are the heap's, so a
-    /// further buffer placed in the heap shows the same bytes from another
-    /// first byte ([`Host::uav_buffer_from`]). Zeroed, as a committed buffer
-    /// is: the heap is new and made zeroed. The heap is counted in `pool`
-    /// (`crate::hostmem`).
+    /// A buffer as [`Host::uav_buffer`]'s of `size` bytes placed `lead`
+    /// bytes (both multiples of 64 KiB) into a heap of its own in the card's
+    /// memory, to the heap's end, with the heap: the buffer's bytes are the
+    /// heap's, so a further buffer placed in the heap shows the same bytes
+    /// from another first byte ([`Host::uav_buffer_from`]), one before them
+    /// with a `lead`. Zeroed, as a committed buffer is: the heap is new and
+    /// made zeroed. The heap is counted in `pool` (`crate::hostmem`).
     #[track_caller]
-    pub(crate) fn uav_buffer_in_heap(&self, pool: Pool, size: u64) -> Option<(ID3D12Resource, ID3D12Heap)> {
-        crate::made::at("card buffer", size);
+    pub(crate) fn uav_buffer_in_heap(&self, pool: Pool, lead: u64, size: u64) -> Option<(ID3D12Resource, ID3D12Heap)> {
+        let whole = lead + size.max(1);
+        crate::made::at("card buffer", whole);
         MADE[4].fetch_add(1, Ordering::Relaxed);
-        MADE[5].fetch_add(size, Ordering::Relaxed);
+        MADE[5].fetch_add(whole, Ordering::Relaxed);
         let desc = D3D12_HEAP_DESC {
-            SizeInBytes: size.max(1),
+            SizeInBytes: whole,
             Properties: D3D12_HEAP_PROPERTIES {
                 Type: D3D12_HEAP_TYPE_DEFAULT,
                 ..Default::default()
@@ -17179,7 +17180,7 @@ impl Host {
             }
         };
         crate::hostmem::heap(pool, &heap);
-        let buffer = self.uav_buffer_from(&heap, 0, size)?;
+        let buffer = self.uav_buffer_from(&heap, lead, size)?;
         note_buffer("unordered access, over a heap of its own", &buffer, size);
         Some((buffer, heap))
     }
@@ -17187,23 +17188,27 @@ impl Host {
     /// [`Host::uav_buffer_in_heap`] in card memory the CPU maps
     /// (`D3D12_HEAP_TYPE_GPU_UPLOAD`, where the host has it), the buffer
     /// mapped: what the CPU writes there the card reads in place, with no
-    /// copy (`LARP_HEAP_DIRECT=1`, `crate::heapfeed`; LarpCity #5707). `None`
-    /// where the host has no such heaps (Windows 11 before 24H2, or no large
-    /// BAR), or one could not be made or mapped: the caller then makes the
-    /// default one and feeds it through the copy queue.
+    /// copy (the fed heap with `LARP_HEAP_DIRECT=1`, `crate::heapfeed`;
+    /// LarpCity #5707; and windows, `crate::shadow`). `None` where the host
+    /// has no such heaps (Windows 11 before 24H2, or no large BAR), or one
+    /// could not be made or mapped (said once, as every window asks): the
+    /// caller then does without one.
     pub(crate) fn uav_buffer_in_mapped_heap(
         &self,
         pool: Pool,
+        lead: u64,
         size: u64,
     ) -> Option<(ID3D12Resource, ID3D12Heap, *mut u8)> {
         if !crate::heapfeed::mapped_heap_allowed(self.card_mapped_supported()) {
             return None;
         }
-        crate::made::at("card buffer", size);
+        static SAID: std::sync::Once = std::sync::Once::new();
+        let whole = lead + size.max(1);
+        crate::made::at("card buffer", whole);
         MADE[4].fetch_add(1, Ordering::Relaxed);
-        MADE[5].fetch_add(size, Ordering::Relaxed);
+        MADE[5].fetch_add(whole, Ordering::Relaxed);
         let desc = D3D12_HEAP_DESC {
-            SizeInBytes: size.max(1),
+            SizeInBytes: whole,
             Properties: D3D12_HEAP_PROPERTIES {
                 Type: D3D12_HEAP_TYPE_GPU_UPLOAD,
                 ..Default::default()
@@ -17215,16 +17220,20 @@ impl Host {
         // SAFETY: plain creation.
         let made = unsafe { self.device.CreateHeap(&desc, &mut heap) };
         let Some(heap) = made.ok().and(heap) else {
-            tracing::warn!(size, "host buffers: no heap in card memory the CPU maps for an unordered-access buffer");
+            SAID.call_once(|| {
+                tracing::warn!(size, "host buffers: no heap in card memory the CPU maps for an unordered-access buffer (said once)");
+            });
             return None;
         };
-        let buffer = self.uav_buffer_from(&heap, 0, size)?;
+        let buffer = self.uav_buffer_from(&heap, lead, size)?;
         let read = D3D12_RANGE::default();
         let mut data: *mut std::ffi::c_void = std::ptr::null_mut();
         // SAFETY: a live buffer in a CPU-visible heap; nothing read back:
         // the range is empty, so the mapping is write-only over PCIe.
         if unsafe { buffer.Map(0, Some(&raw const read), Some(&mut data)) }.is_err() || data.is_null() {
-            tracing::warn!(size, "host buffers: a buffer in card memory the CPU maps could not be mapped");
+            SAID.call_once(|| {
+                tracing::warn!(size, "host buffers: a buffer in card memory the CPU maps could not be mapped (said once)");
+            });
             return None;
         }
         crate::hostmem::heap(pool, &heap);

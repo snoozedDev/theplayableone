@@ -3689,8 +3689,8 @@ pub(super) fn fed_bytes(resource: &[u32; 14], desc: &[u32; 16]) -> Result<(u64, 
 /// [`buffer_srv`] on `shadow`, the copy of the title buffer `[address,
 /// address + len)`: the buffer of the host's on the element grid it was
 /// made on instead of the copy's own (a typed view off the copy's elements,
-/// `crate::shadow::Shadow::on_element`: the fed heap's heap, or a loose
-/// window's heap of its own for stride-12 views — issue #266), and the
+/// `crate::shadow::Shadow::on_element`: the fed heap's heap, or a window's
+/// heap of its own, for 12-byte elements; issue #266), and the
 /// bytes its raw view begins early by.
 fn buffer_srv_on(
     shadow: &crate::shadow::Shadow,
@@ -3742,7 +3742,7 @@ fn buffer_srv_on(
     // The host buffer the view is made on: the copy, or for a typed view
     // not on an element of it, a buffer of the same bytes on the element's
     // grid where the copy has one (`Shadow::on_element`: the fed heap, or
-    // a loose window's heap of its own), with its bytes.
+    // a window in a heap of its own), with its bytes.
     let mut on_grid: Option<(ID3D12Resource, u64)> = None;
     if window.is_none() {
         let mut start = offset;
@@ -5281,6 +5281,185 @@ mod tests {
         assert_eq!(bits[1].load(Relaxed), 1);
         assert_eq!(*kept[65].lock().unwrap(), Some(65));
         assert!(slots.take_kept(63, 66, 1, &bits, &kept).is_empty());
+    }
+
+    /// Views of 12-byte elements of every kind of copy with alias lines, at
+    /// every start on 4 bytes of the first 192 KiB and a sample above, read
+    /// back through a shader. The copy is written by a shader through its own
+    /// buffer in the same submission.
+    #[test]
+    #[ignore = "requires a D3D12 device; run alone"]
+    fn views_of_12_byte_elements_read_the_copy_at_every_start() {
+        use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
+        use windows::core::{Interface, s};
+
+        const START: u64 = 0x7_0000_0000;
+        const LEN: u64 = 1 << 20;
+        const COUNT: u32 = 64;
+        const VIEW: u64 = COUNT as u64 * 12;
+
+        // Word `i` of the copy is `i + 1`: no right answer is the zero a null view reads.
+        let fill = "RWByteAddressBuffer o : register(u0);
+            [numthreads(64, 1, 1)] void main(uint i : SV_DispatchThreadID) { o.Store(i * 4, asuint(i + 1.0)); }";
+        let read = "Buffer<float3> v : register(t0);
+            RWByteAddressBuffer o : register(u0);
+            cbuffer C : register(b0) { uint at; };
+            [numthreads(1, 1, 1)] void main() { o.Store3(at * 24, asuint(v[0])); o.Store3(at * 24 + 12, asuint(v[63])); }";
+
+        let host = host().expect("a D3D12 device");
+        let device: ID3D12Device = host.device.cast().unwrap();
+        let starts: Vec<u64> =
+            (0..192 << 10).step_by(4).chain((192 << 10..LEN - VIEW).step_by(4 * 331)).chain([LEN - VIEW]).collect();
+        let range = D3D12_DESCRIPTOR_RANGE {
+            RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
+            NumDescriptors: 1,
+            ..Default::default()
+        };
+        let parameter = |kind, anonymous| D3D12_ROOT_PARAMETER {
+            ParameterType: kind,
+            Anonymous: anonymous,
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        };
+        let table = D3D12_ROOT_DESCRIPTOR_TABLE { NumDescriptorRanges: 1, pDescriptorRanges: &range };
+        let constants = D3D12_ROOT_CONSTANTS { Num32BitValues: 1, ..Default::default() };
+        let parameters = [
+            parameter(
+                D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+                D3D12_ROOT_PARAMETER_0 { DescriptorTable: table },
+            ),
+            parameter(D3D12_ROOT_PARAMETER_TYPE_UAV, D3D12_ROOT_PARAMETER_0 { Descriptor: Default::default() }),
+            parameter(D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS, D3D12_ROOT_PARAMETER_0 { Constants: constants }),
+        ];
+        let signature = D3D12_ROOT_SIGNATURE_DESC {
+            NumParameters: parameters.len() as u32,
+            pParameters: parameters.as_ptr(),
+            ..Default::default()
+        };
+        let mut blob = None;
+        // SAFETY: the description and what it points to outlive the call; the blob is read inside its size.
+        let root: ID3D12RootSignature = unsafe {
+            D3D12SerializeRootSignature(&signature, D3D_ROOT_SIGNATURE_VERSION_1, &mut blob, None).unwrap();
+            let blob = blob.unwrap();
+            let bytes = std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
+            device.CreateRootSignature(0, bytes).unwrap()
+        };
+        let pipeline = |source: &str| -> ID3D12PipelineState {
+            let code = crate::host::compile(source, s!("main"), s!("cs_5_1")).expect("the test's shader");
+            let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                // SAFETY: borrows the live root signature for the call; the field drops nothing.
+                pRootSignature: unsafe { std::mem::transmute_copy(&root) },
+                CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+                ..Default::default()
+            };
+            // SAFETY: a valid description whose shader outlives the call.
+            unsafe { device.CreateComputePipelineState(&desc) }.unwrap()
+        };
+        let (fill, read) = (pipeline(fill), pipeline(read));
+
+        let mapped = || crate::shadow::MAPPED[0].load(std::sync::atomic::Ordering::Relaxed);
+        let mapped_before = mapped();
+        for (kind, shadow) in crate::shadow::copies_with_lines(START, LEN) {
+            let Some(shadow) = shadow else {
+                assert!(kind.starts_with("window mapped") && !host.card_mapped_supported(), "no {kind}");
+                eprintln!("{kind}: the host has no such memory; skipped");
+                continue;
+            };
+            // SAFETY: plain creation; every descriptor written lies inside the heap made for them, the lists'
+            // objects outlive the wait for the queue, and the read-back buffer is read inside its size after it.
+            let (made, got) = unsafe {
+                let desc = D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    NumDescriptors: starts.len() as u32,
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                    NodeMask: 0,
+                };
+                let views: ID3D12DescriptorHeap = device.CreateDescriptorHeap(&desc).unwrap();
+                let step = device.GetDescriptorHandleIncrementSize(desc.Type) as usize;
+                let cpu = views.GetCPUDescriptorHandleForHeapStart().ptr;
+                let gpu = views.GetGPUDescriptorHandleForHeapStart().ptr;
+                let mut made = Vec::new();
+                for (i, start) in starts.iter().enumerate() {
+                    let at = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu + i * step };
+                    let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                        Format: DXGI_FORMAT_R32G32B32_FLOAT,
+                        ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                            Buffer: D3D12_BUFFER_SRV { NumElements: COUNT, ..Default::default() },
+                        },
+                    };
+                    // What a view that is refused leaves: reads zeros.
+                    device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&desc), at);
+                    made.push(buffer_srv_on(&shadow, START + start, VIEW, desc, at).is_some());
+                }
+
+                let bytes = starts.len() as u64 * 24;
+                let out = host.uav_buffer(crate::hostmem::Pool::Diagnostics, bytes).unwrap();
+                let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() };
+                let desc = D3D12_RESOURCE_DESC { Flags: D3D12_RESOURCE_FLAG_NONE, ..out.GetDesc() };
+                let mut back: Option<ID3D12Resource> = None;
+                let state = D3D12_RESOURCE_STATE_COPY_DEST;
+                device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut back).unwrap();
+                let back = back.unwrap();
+
+                let direct = D3D12_COMMAND_LIST_TYPE_DIRECT;
+                let queue: ID3D12CommandQueue =
+                    device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: direct, ..Default::default() }).unwrap();
+                let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(direct).unwrap();
+                let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, direct, &allocator, None).unwrap();
+                list.SetDescriptorHeaps(&[Some(views.clone())]);
+                list.SetComputeRootSignature(&root);
+                list.SetPipelineState(&fill);
+                list.SetComputeRootUnorderedAccessView(1, shadow.buffer.GetGPUVirtualAddress());
+                list.Dispatch((LEN / 4 / 64) as u32, 1, 1);
+                list.ResourceBarrier(&[crate::host::transition(
+                    &shadow.buffer,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                )]);
+                list.SetPipelineState(&read);
+                list.SetComputeRootUnorderedAccessView(1, out.GetGPUVirtualAddress());
+                for i in 0..starts.len() {
+                    let view = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: gpu + (i * step) as u64 };
+                    list.SetComputeRootDescriptorTable(0, view);
+                    list.SetComputeRoot32BitConstant(2, i as u32, 0);
+                    list.Dispatch(1, 1, 1);
+                }
+                list.ResourceBarrier(&[crate::host::transition(
+                    &out,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                )]);
+                list.CopyResource(&back, &out);
+                list.Close().unwrap();
+                queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
+                let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+                let event = CreateEventW(None, false, false, None).unwrap();
+                queue.Signal(&fence, 1).unwrap();
+                fence.SetEventOnCompletion(1, event).unwrap();
+                WaitForSingleObject(event, INFINITE);
+                let _ = windows::Win32::Foundation::CloseHandle(event);
+                device.GetDeviceRemovedReason().expect("the device is still there");
+
+                let mut data = std::ptr::null_mut();
+                back.Map(0, None, Some(&mut data)).unwrap();
+                (made, std::slice::from_raw_parts(data.cast::<[f32; 6]>(), starts.len()).to_vec())
+            };
+            let wrong: Vec<_> = starts
+                .iter()
+                .zip(made.iter().zip(&got))
+                .filter(|(start, (made, got))| {
+                    let first = (**start / 4) as f32 + 1.0;
+                    let want = [0.0, 1.0, 2.0, 189.0, 190.0, 191.0].map(|i| first + i);
+                    !**made || **got != want
+                })
+                .collect();
+            let null = made.iter().filter(|made| !**made).count();
+            eprintln!("{kind}: {} views, {null} left null, {} read wrong", starts.len(), wrong.len());
+            assert!(wrong.is_empty(), "{kind}: (start, (made, read)) {:?}", &wrong[..wrong.len().min(4)]);
+        }
+        // Each mapped window gave back what it took of the room for them.
+        assert_eq!(mapped(), mapped_before);
     }
 
     #[test]

@@ -1,8 +1,8 @@
 blank_issues_enabled: false
 contact_links:
-  - name: Questions and help
+  - name: Linux and Proton setup for theplayableone
+    url: https://github.com/snoozedDev/theplayableone/blob/main/linux/README.md
+    about: Build the fork from source and check the required files.
+  - name: Upstream VODKA community
     url: https://fluxer.gg/KWtkSeP9
-    about: Setup questions and quick help on the VODKA Fluxer server.
-  - name: Experimental Linux setup
-    url: https://github.com/skuza-oss/vodka/blob/main/linux/README.md
-    about: Run the portable build with Proton or Wine and check the required files.
+    about: For questions about official VODKA builds and releases only.

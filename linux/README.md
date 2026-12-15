@@ -1,10 +1,14 @@
-# VODKA on Linux (experimental)
+# theplayableone on Linux (experimental)
+
+To run [theplayableone](../README.md) through Proton, [build from this checkout](#build-from-a-source-checkout), then follow the [terminal instructions](#terminal-quick-start-with-proton). The fork keeps VODKA’s executable names and default paths. Use separate save, prefix and cache directories when comparing builds.
+
+The release archives, version numbers and compatibility reports in this guide refer to [upstream VODKA](https://github.com/skuza-oss/vodka/releases).
 
 Windows and Linux share one Tauri desktop launcher. On Linux, run the native `vodka-launcher` directly from the extracted package. It starts the Windows runtime with [umu-launcher](https://github.com/Open-Wine-Components/umu-launcher) and Proton, or with a configured Wine prefix. The scripts launch the command-line runtime directly. They do not require WebView2 or the Windows installer. Direct3D 12 runs through [vkd3d-proton](https://github.com/HansKristian-Work/vkd3d-proton). Skip the Windows Agility SDK download on Linux.
 
-You need an x86-64-v3 CPU with AVX2, a current 64-bit Vulkan driver, a supported GPU and your own game files. Check `vulkaninfo --summary` for the hardware GPU before troubleshooting VODKA. A software renderer is unsuitable. The community reported gameplay on NVIDIA with GE-Proton 11-17 in [#204](https://github.com/skuza-oss/vodka/pull/204). That report covers an earlier build. Other drivers, GPUs and releases need testing.
+You need an x86-64-v3 CPU with AVX2, a current 64-bit Vulkan driver, a supported GPU and your own game files. Check `vulkaninfo --summary` for the hardware GPU before troubleshooting the runtime. A software renderer is unsuitable. The community reported gameplay on NVIDIA with GE-Proton 11-17 in [#204](https://github.com/skuza-oss/vodka/pull/204). That report covers an earlier build. Other drivers, GPUs and releases need testing.
 
-## Desktop quick start
+## Desktop quick start with a packaged build
 
 Use a graphical Linux session with GTK 3, WebKitGTK 4.1, desktop fonts and `xdg-utils` for opening folders and links. On Ubuntu 22.04 the runtime packages include `libgtk-3-0` and `libwebkit2gtk-4.1-0`. Keep the launcher, `vodka.exe`, `linux/` and `shader-replace/` together.
 
@@ -33,7 +37,7 @@ Settings live in `$XDG_CONFIG_HOME/vodka/launcher-config.json` (usually `~/.conf
 
 ## Terminal quick start with Proton
 
-1. Use the extracted Linux package above or download `vodka-win64.zip` and `SHA256SUMS.txt` from the same release. Compare `sha256sum vodka-win64.zip` with the ZIP entry. Extract into a new, writable folder on a Linux filesystem, separate from the game. Open a terminal there.
+1. For **theplayableone**, open a terminal in the checkout root after building. For **upstream VODKA**, use the extracted Linux package above or download `vodka-win64.zip` and `SHA256SUMS.txt` from the same release. Compare `sha256sum vodka-win64.zip` with the ZIP entry. Extract into a new, writable folder on a Linux filesystem, separate from the game. Open a terminal there.
 2. Install Bash, coreutils, curl, cabextract and umu-launcher through your distribution or trusted upstream packages. Install a recent [GE-Proton](https://github.com/GloriousEggroll/proton-ge-custom) or Proton Experimental. The scripts look in common Steam locations. To pick a specific install, set `PROTONPATH` to its directory, for example `export PROTONPATH="$HOME/.local/share/Steam/steamapps/common/Proton - Experimental"`.
 3. Review the Microsoft Windows SDK license for your use. To download its x64 shader compiler from Microsoft, run the first command below. It verifies the SHA-256 of both the cabinet and DLL, then places `d3dcompiler_47.dll` beside `vodka.exe`. It leaves existing files and links alone. Skip this step if the same verified compiler is already installed in your prefix.
 4. Run the checks and substitute your game path below. The folder can contain `game_scarlett_master.exe` directly or in a `game/` subfolder. An explicit executable path also works.
@@ -80,7 +84,7 @@ The graphics driver must expose Shader Model 6.6 and enhanced barriers through v
 - Saves default to `$XDG_DATA_HOME/vodka/data` (usually `~/.local/share/vodka/data`). The default prefix is a sibling named `proton` or `wine`. Cache defaults to `$XDG_CACHE_HOME/vodka` (usually `~/.cache/vodka`). Keep saves, prefix and cache separate and outside the source tree. Back up saves before changing builds or runners.
 - Set `LARP_LINUX_DATA`, `LARP_LINUX_CACHE` and `WINEPREFIX` to absolute Linux directories to override these defaults. The wrapper also accepts absolute Linux paths in `LARP_DATA_DIR` and `LARP_CACHE_DIR`. It converts paths to Windows syntax before launching. Avoid colons and backslashes in Linux filenames.
 - Set `LARP_GAME_EXE` to reuse a game path. Put runtime options after `--`. For example, `LARP_FRAME_RATE=60 bash linux/run.sh "$LARP_GAME_EXE" -- --console series-s`. For runner output, append `>>"$HOME/vodka.log" 2>&1`.
-- Some Proton versions lose VODKA’s terminal output. Under Proton, `run.sh` prints the path to a separate VODKA log (normally `~/.cache/vodka/last-run.log`). Copy it before the next run, including `--config` or shader preparation. Set `LARP_LOG_FILE=` to disable it. Wine leaves file logging off by default.
+- Some Proton versions lose the runtime’s terminal output. Under Proton, `run.sh` prints the path to a separate log (normally `~/.cache/vodka/last-run.log`). Copy it before the next run, including `--config` or shader preparation. Set `LARP_LOG_FILE=` to disable it. Wine leaves file logging off by default.
 - To choose a log on Proton or Wine, set `LARP_LOG_FILE` to an absolute file path in an existing writable directory outside the checkout. Each launch overwrites that file. The wrapper skips Linux paths pointing to symlinks or special files. If the file cannot be opened, logging continues on stderr. Review paths before sharing.
 - For missing imports, check the complete archive and the chosen runner's x64 libraries. For shader errors, check the matching `shader-replace/` folder and verified compiler. Use a fresh folder if an existing DLL conflicts. An SDK cabinet warning about extra bytes at the end can occur during extraction. Both hashes must pass.
 - If the log says `Load4` is missing on `RWByteAddressBuffer` while compiling `copies of positions`, check which shader compiler Wine loaded. Run `bash linux/setup.sh --check` from the extracted archive. If the compiler is missing, use `bash linux/setup.sh --install-compiler`, then launch through `linux/run.sh`. It requests the native compiler for that launch only. The expected x64 DLL SHA-256 is `3e56c1a0867aa04cbca948b3664fcac5d51275865cd044a45a3fd6ce636ee914`. With hardware ray tracing enabled and supported, look for `host ray tracing: on` in the startup log. See [the Proton report in #3](https://github.com/skuza-oss/vodka/issues/3).
@@ -95,7 +99,7 @@ bash linux/build.sh --check-deps
 bash linux/build.sh
 ```
 
-The dependency check reports the required Rust toolchain and target if missing. The executable goes to `target/x86_64-pc-windows-msvc/release/vodka.exe`. Keep the same `CARGO_TARGET_DIR` if you override the Cargo output path. The build always puts compiled shaders in `target/shader-replace/`. Run the same setup and launch commands from the checkout root. Run `bash linux/tests/launcher.sh` for offline wrapper tests.
+The dependency check reports the required Rust toolchain and target if missing. The executable goes to `target/x86_64-pc-windows-msvc/release/vodka.exe`. Keep the same `CARGO_TARGET_DIR` if you override the Cargo output path. The build always puts compiled shaders in `target/shader-replace/`. Run the [Proton setup and launch commands](#terminal-quick-start-with-proton) from the checkout root. Run `bash linux/tests/launcher.sh` for offline wrapper tests.
 
 ### Building the shared launcher
 

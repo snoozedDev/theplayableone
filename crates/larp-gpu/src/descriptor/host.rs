@@ -64,15 +64,6 @@ pub(crate) struct HostHeap {
     /// in `kept`, packed as atomic bitset words so `release()` skips locking
     /// `kept` for single slots held by lists (`make_held`).
     kept_dynamic: Box<[std::sync::atomic::AtomicU64]>,
-    /// How many dynamic slots are free (changed under `next`'s lock): with
-    /// fewer than a taker needs, the search is not made.
-    free: std::sync::atomic::AtomicU32,
-    /// The shortest run that found no free slots since slots were last
-    /// given back (changed under `next`'s lock; `u32::MAX`: none). Until
-    /// something is given back the free runs only shrink, so a run of that
-    /// length or longer is refused without the search, which walks the
-    /// whole ring under the lock every taker needs.
-    too_long: std::sync::atomic::AtomicU32,
     /// View heaps: the bytes per element of the buffer view at each title
     /// slot, for shaders that pick a buffer by an index they compute
     /// (`larp_shader::emit::SLOT_STRIDES`): an upload buffer of
@@ -87,14 +78,14 @@ pub(crate) struct HostHeap {
     /// `stage::REGION` never outlive its mapping; larp #5488). Every slot of
     /// the heap lies below that count.
     shifts: Option<(u64, std::sync::Arc<Shifts>)>,
-    /// Title slots holding buffer views. Such a view gets its host slot
-    /// (and its memory a host copy) only when something reads it: a draw
-    /// through a table, or [`HostHeap::buffer_slots`] for shaders that pick
-    /// buffers from the whole heap.
-    buffers: Mutex<std::collections::BTreeSet<u32>>,
+    /// Title slots holding buffer views (lock-free atomic bitset, `larpcity/larp#888`).
+    /// Such a view gets its host slot (and its memory a host copy) only when
+    /// something reads it: a draw through a table, or [`HostHeap::buffer_slots`]
+    /// for shaders that pick buffers from the whole heap.
+    buffers: AtomicSlotSet,
     /// Of those and of the slots that left the set: the ones written since
-    /// [`HostHeap::buffer_changes`] last took them.
-    changed: Mutex<std::collections::HashSet<u32>>,
+    /// [`HostHeap::buffer_changes`] last took them (lock-free 2-level bitset).
+    changed: AtomicChangeSet,
     /// Diagnostics: per slot (the title's, then the dynamic ones), why the
     /// placed texture view it was last made from reads nothing
     /// (`crate::nullviews`; 0: it reads its texture, or is no such view).
@@ -141,14 +132,198 @@ impl Mirrored {
     }
 }
 
+/// Lock-free atomic bitset of title descriptor slots (`HostHeap::buffers`).
+struct AtomicSlotSet {
+    bits: Box<[std::sync::atomic::AtomicU64]>,
+    len: u32,
+}
+
+impl AtomicSlotSet {
+    fn new(len: u32) -> Self {
+        let words = (len as usize).div_ceil(64);
+        Self {
+            bits: (0..words).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
+            len,
+        }
+    }
+
+    #[inline]
+    fn insert(&self, index: u32) -> bool {
+        if index >= self.len {
+            return false;
+        }
+        let mask = 1u64 << (index & 63);
+        (self.bits[(index >> 6) as usize].fetch_or(mask, std::sync::atomic::Ordering::AcqRel) & mask) == 0
+    }
+
+    #[inline]
+    fn remove(&self, index: u32) -> bool {
+        if index >= self.len {
+            return false;
+        }
+        let mask = 1u64 << (index & 63);
+        (self.bits[(index >> 6) as usize].fetch_and(!mask, std::sync::atomic::Ordering::AcqRel) & mask) != 0
+    }
+
+    #[inline]
+    fn contains(&self, index: u32) -> bool {
+        if index >= self.len {
+            return false;
+        }
+        let mask = 1u64 << (index & 63);
+        (self.bits[(index >> 6) as usize].load(std::sync::atomic::Ordering::Acquire) & mask) != 0
+    }
+
+    fn collect_all(&self) -> Vec<u32> {
+        let mut out = Vec::new();
+        for (w, word) in self.bits.iter().enumerate() {
+            let mut bits = word.load(std::sync::atomic::Ordering::Acquire);
+            if bits == 0 {
+                continue;
+            }
+            let base = (w as u32) << 6;
+            while bits != 0 {
+                let b = bits.trailing_zeros();
+                bits &= bits - 1;
+                out.push(base + b);
+            }
+        }
+        out
+    }
+
+    #[cfg(any(feature = "diagnostics", test))]
+    fn collect_from(&self, from: u32, most: usize) -> Vec<u32> {
+        if from >= self.len || most == 0 {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(most.min(64));
+        let start_word = (from >> 6) as usize;
+        let first_mask = !0u64 << (from & 63);
+        for (offset, word) in self.bits[start_word..].iter().enumerate() {
+            let mut bits = word.load(std::sync::atomic::Ordering::Acquire);
+            if offset == 0 {
+                bits &= first_mask;
+            }
+            if bits == 0 {
+                continue;
+            }
+            let base = ((start_word + offset) as u32) << 6;
+            while bits != 0 {
+                let b = bits.trailing_zeros();
+                bits &= bits - 1;
+                out.push(base + b);
+                if out.len() == most {
+                    return out;
+                }
+            }
+        }
+        out
+    }
+
+    #[cfg(any(feature = "diagnostics", test))]
+    fn count(&self) -> usize {
+        self.bits
+            .iter()
+            .map(|w| w.load(std::sync::atomic::Ordering::Relaxed).count_ones() as usize)
+            .sum()
+    }
+
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.bits.iter().all(|w| w.load(std::sync::atomic::Ordering::Acquire) == 0)
+    }
+}
+
+/// Lock-free 2-level atomic change bitset (`HostHeap::changed`).
+///
+/// Writers set the leaf bit first (`SeqCst`) and then ensure the coarse
+/// summary bit is set; drainers clear the summary word first (`SeqCst`) and
+/// then swap each flagged leaf word (`SeqCst`). By `SeqCst` total order, any
+/// leaf write that lands after a drainer's leaf swap sees either the cleared
+/// summary bit (and re-sets it) or a concurrent writer's fresh summary bit, so
+/// no change can ever be lost.
+struct AtomicChangeSet {
+    bits: Box<[std::sync::atomic::AtomicU64]>,
+    summary: Box<[std::sync::atomic::AtomicU64]>,
+    len: u32,
+}
+
+impl AtomicChangeSet {
+    fn new(len: u32) -> Self {
+        let words = (len as usize).div_ceil(64);
+        let summary_words = words.div_ceil(64);
+        Self {
+            bits: (0..words).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
+            summary: (0..summary_words).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
+            len,
+        }
+    }
+
+    #[inline]
+    fn insert(&self, index: u32) {
+        use std::sync::atomic::Ordering;
+        if index >= self.len {
+            return;
+        }
+        let word = (index >> 6) as usize;
+        let mask = 1u64 << (index & 63);
+        self.bits[word].fetch_or(mask, Ordering::SeqCst);
+        let sw = word >> 6;
+        let smask = 1u64 << (word & 63);
+        if self.summary[sw].load(Ordering::SeqCst) & smask == 0 {
+            self.summary[sw].fetch_or(smask, Ordering::Release);
+        }
+    }
+
+    #[cfg(any(feature = "diagnostics", test))]
+    #[inline]
+    fn contains(&self, index: u32) -> bool {
+        if index >= self.len {
+            return false;
+        }
+        let mask = 1u64 << (index & 63);
+        (self.bits[(index >> 6) as usize].load(std::sync::atomic::Ordering::Acquire) & mask) != 0
+    }
+
+    fn drain(&self) -> Vec<u32> {
+        use std::sync::atomic::Ordering;
+        let mut out = Vec::new();
+        for (sw, summary_word) in self.summary.iter().enumerate() {
+            if summary_word.load(Ordering::Acquire) == 0 {
+                continue;
+            }
+            let mut sm = summary_word.swap(0, Ordering::SeqCst);
+            let word_base = sw << 6;
+            while sm != 0 {
+                let bit = sm.trailing_zeros() as usize;
+                sm &= sm - 1;
+                let word_idx = word_base + bit;
+                let mut bits = self.bits[word_idx].swap(0, Ordering::SeqCst);
+                let slot_base = (word_idx as u32) << 6;
+                while bits != 0 {
+                    let b = bits.trailing_zeros();
+                    bits &= bits - 1;
+                    out.push(slot_base + b);
+                }
+            }
+        }
+        out
+    }
+
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.bits.iter().all(|w| w.load(std::sync::atomic::Ordering::Acquire) == 0)
+    }
+}
+
 /// `buffer` names the maker of a live buffer, or is None for a removal.
 /// The heap pass updates this very pick from the view it just made. Skip
 /// only its own insertion: a title write may already have queued the same
 /// slot since the pass took the changes. Adapted from iceboerg00/larp-amd
 /// 9fc9808c (larp-amd-refined d7f9d664, GPL-3.0), scoped to the producer.
-fn queue_buffer_change(changed: &Mutex<std::collections::HashSet<u32>>, index: u32, buffer: Option<By>) {
+fn queue_buffer_change(changed: &AtomicChangeSet, index: u32, buffer: Option<By>) {
     if buffer != Some(By::HeapPass) {
-        changed.lock().unwrap_or_else(|e| e.into_inner()).insert(index);
+        changed.insert(index);
     }
 }
 
@@ -158,7 +333,7 @@ fn queue_buffer_change(changed: &Mutex<std::collections::HashSet<u32>>, index: u
 fn publish_mirror_key(
     made: &mut crate::renderopt::MadeSlot<'_>,
     ready: &std::sync::atomic::AtomicU64,
-    changed: &Mutex<std::collections::HashSet<u32>>,
+    changed: &AtomicChangeSet,
     index: u32,
     publication: Result<u64, UploadUnavailable>,
 ) {
@@ -175,25 +350,18 @@ fn publish_mirror_key(
     }
 }
 
-/// Drains `changed` into a `Vec` while retaining the hash table allocation
-/// across frames (capped so a one-off burst does not keep an unbounded table).
-fn drain_buffer_changes(changed: &Mutex<std::collections::HashSet<u32>>) -> Vec<u32> {
-    let mut guard = changed.lock().unwrap_or_else(|e| e.into_inner());
-    let out: Vec<u32> = guard.drain().collect();
-    if guard.capacity() > 65_536 {
-        guard.shrink_to(65_536);
-    }
-    out
+/// Drains `changed` lock-free via its 2-level summary bitset.
+fn drain_buffer_changes(changed: &AtomicChangeSet) -> Vec<u32> {
+    changed.drain()
 }
 
-/// Updates `buffers` membership for title slot `index` (serialized by the
-/// caller's `self.made.lock(index)`) and notifies `changed` outside the
-/// `buffers` mutex so the two locks never nest. When `mirror` is active,
-/// both non-buffer-to-non-buffer and buffer-to-buffer steady-state writes
-/// skip locking `buffers`.
+/// Updates lock-free `buffers` membership for title slot `index` (serialized
+/// by the caller's `self.made.lock(index)`) and notifies `changed`. When
+/// `mirror` is active, both non-buffer-to-non-buffer and buffer-to-buffer
+/// steady-state writes skip touching `buffers`.
 fn update_buffer_membership(
-    buffers: &Mutex<std::collections::BTreeSet<u32>>,
-    changed: &Mutex<std::collections::HashSet<u32>>,
+    buffers: &AtomicSlotSet,
+    changed: &AtomicChangeSet,
     mirror: Option<&crate::renderopt::Mirror>,
     index: u32,
     is_buffer: bool,
@@ -201,8 +369,7 @@ fn update_buffer_membership(
 ) {
     if is_buffer {
         if mirror.is_none_or(|m| !m.is_buffer(index)) {
-            let mut guard = buffers.lock().unwrap_or_else(|e| e.into_inner());
-            guard.insert(index);
+            buffers.insert(index);
             if let Some(mirror) = mirror {
                 mirror.set_buffer(index, true);
             }
@@ -213,14 +380,10 @@ fn update_buffer_membership(
     if mirror.is_some_and(|m| !m.is_buffer(index)) {
         return;
     }
-    let was = {
-        let mut guard = buffers.lock().unwrap_or_else(|e| e.into_inner());
-        let removed = guard.remove(&index);
-        if let Some(mirror) = mirror {
-            mirror.set_buffer(index, false);
-        }
-        removed
-    };
+    let was = buffers.remove(index);
+    if let Some(mirror) = mirror {
+        mirror.set_buffer(index, false);
+    }
     if was {
         queue_buffer_change(changed, index, None);
     }
@@ -423,16 +586,61 @@ pub(crate) fn probe_view_limit() {
     });
 }
 
-/// The dynamic slots of a view heap: single slots a list takes for a constant view or a view that is not
-/// staged, the views of the scratch chunks that hold lists, the root
+/// Keep the title clamp and raw heap-view index baked into shaders fixed.
+/// Only the split inside this reservation is private to the host. Promoted
+/// descriptor bundles need contiguous runs and cannot fall back to staging,
+/// while an unstaged view can still be made in a list's own slots.
+const LIST_SLOTS: u32 = (1 << 17) + (1 << 18);
+
+/// The dynamic slots of a view heap: promoted bundles, single slots for
+/// constants and unstaged views, the views of scratch chunks, the root
 /// UAVs' one-view tables and the runs of title memory's copies
 /// (`crate::memory`). A list holds the slots it took until its submissions
 /// have run, or it is reset or released.
+///
+/// Keep the long-standing split until peak use in demanding scenes is
+/// measured ([`note_singles_peak`]): moving slots from the staged region
+/// trades staged views for bundle room.
 const SINGLES: u32 = 1 << 17;
 
 /// The slots of the view heap made first that hold the staged views
 /// (`super::stage`), past the single slots.
-const STAGED: u32 = 1 << 18;
+const STAGED: u32 = LIST_SLOTS - SINGLES;
+
+const _: () = assert!(SINGLES == 131_072 && STAGED == 262_144);
+
+/// The most single slots any view heap had taken at once since the start
+/// (fixed slots included), for headroom reports.
+static SINGLES_PEAK: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// The highest eighth of the single slots already reported in the log.
+static SINGLES_PEAK_EIGHTH: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// The lifetime peak of single slots in use, and the capacity per heap.
+#[cfg(any(feature = "diagnostics", test))]
+fn singles_peak() -> (u32, u32) {
+    (SINGLES_PEAK.load(std::sync::atomic::Ordering::Relaxed), SINGLES)
+}
+
+/// A view heap reached a new peak of `used` of its `capacity` single slots.
+/// Logs once for each new eighth from half full on, so release logs show
+/// the real headroom without a per-frame cost.
+#[cold]
+fn note_singles_peak(used: u32, capacity: u32) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if SINGLES_PEAK.fetch_max(used, Relaxed) >= used || capacity == 0 {
+        return;
+    }
+    let eighth = (u64::from(used) * 8 / u64::from(capacity)) as u32;
+    if eighth >= 4 && SINGLES_PEAK_EIGHTH.fetch_max(eighth, Relaxed) < eighth {
+        tracing::info!(
+            used,
+            capacity,
+            staged = STAGED,
+            "dynamic descriptor slots: new peak, {}% of the single slots in use",
+            u64::from(used) * 100 / u64::from(capacity),
+        );
+    }
+}
 
 /// Where the title's slots end in a host view heap of
 /// `size` slots whose last one is null. The slot there is null too, what
@@ -440,7 +648,7 @@ const STAGED: u32 = 1 << 18;
 /// (`larp_shader::emit::set_view_title_limit`); the single slots and
 /// the staged views follow it.
 pub(super) fn title_end(size: u32) -> u32 {
-    size.saturating_sub(2 + SINGLES + STAGED)
+    size.saturating_sub(2 + LIST_SLOTS)
 }
 
 /// Diagnostics: the highest title slot a device call wrote (plus one; 0:
@@ -663,12 +871,10 @@ impl HostHeap {
             kept_dynamic: (0..(dynamic as usize).div_ceil(64))
                 .map(|_| std::sync::atomic::AtomicU64::new(0))
                 .collect(),
-            free: std::sync::atomic::AtomicU32::new(dynamic.saturating_sub(fixed)),
-            too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
             strides,
             shifts,
-            buffers: Mutex::default(),
-            changed: Mutex::default(),
+            buffers: AtomicSlotSet::new(if sampler { 0 } else { count }),
+            changed: AtomicChangeSet::new(if sampler { 0 } else { count }),
             #[cfg(feature = "diagnostics")]
             null_why: (0..if sampler { 0 } else { slots_end })
                 .map(|_| std::sync::atomic::AtomicU8::new(0))
@@ -1014,8 +1220,10 @@ pub(crate) mod drawstat {
             u64::MAX => "none were taken".to_owned(),
             free => format!("the fewest free were {free}"),
         };
+        let (peak, singles) = super::singles_peak();
         tracing::debug!(
-            "  dynamic slots taken per frame: {:.0} by the one-view tables of root UAVs; since the last report {fewest}",
+            "  dynamic slots taken per frame: {:.0} by the one-view tables of root UAVs; since the last report {fewest}; \
+             most in use since the start {peak} of {singles}",
             v[SLOTS_ROOT_UAVS],
         );
         tracing::debug!(
@@ -1125,11 +1333,17 @@ fn word_mask(lo: usize, hi: usize) -> u64 {
 }
 
 /// Packed bitset allocator for dynamic descriptor slots (`1` = taken, `0` = free).
-/// Fitting 131,072 slots in 16 KiB keeps the bitmap L1-resident and lets scans
-/// skip 64 taken slots per instruction via `(!word).trailing_zeros()`.
+/// The 16 KiB bitmap (131,072 slots), free count, peak and failed-run cache
+/// change under one lock.
 struct DynamicSlots {
     next: u32,
     len: u32,
+    free: u32,
+    /// The most slots taken at once (fixed slots included).
+    peak: u32,
+    /// Shortest failed search since the last release. Until a release,
+    /// free runs can only shrink, so avoid repeating a full bitmap scan.
+    too_long: u32,
     words: Box<[u64]>,
 }
 
@@ -1142,8 +1356,15 @@ impl DynamicSlots {
         {
             *last |= !0u64 << rem;
         }
-        let mut slots = Self { next: 0, len, words };
         let fixed = fixed.min(len);
+        let mut slots = Self {
+            next: 0,
+            len,
+            free: len - fixed,
+            peak: fixed,
+            too_long: u32::MAX,
+            words,
+        };
         if fixed > 0 {
             slots.set_range(0, fixed as usize);
             slots.next = if fixed == len { 0 } else { fixed };
@@ -1151,10 +1372,29 @@ impl DynamicSlots {
         slots
     }
 
+    fn take_batch(&mut self, n: u32, preferred: u32) -> Option<(u32, u32)> {
+        let batch = batch_size(n, preferred, self.free, self.len);
+        if batch > n
+            && let Some(first) = self.take(batch as usize)
+        {
+            return Some((first as u32, batch));
+        }
+        self.take(n as usize).map(|first| (first as u32, n))
+    }
+
     fn take(&mut self, n: usize) -> Option<usize> {
-        if n == 0 || n > self.len as usize {
+        if n == 0 || n > self.free as usize || n >= self.too_long as usize {
             return None;
         }
+        let Some(first) = self.find_and_take(n) else {
+            self.too_long = n as u32;
+            return None;
+        };
+        self.free -= n as u32;
+        Some(first)
+    }
+
+    fn find_and_take(&mut self, n: usize) -> Option<usize> {
         if n == 1 {
             return self.take_one();
         }
@@ -1273,6 +1513,10 @@ impl DynamicSlots {
             self.words[w] = prev & !mask;
             pos = w * 64 + hi;
         }
+        if given > 0 {
+            self.free += given;
+            self.too_long = u32::MAX;
+        }
         given
     }
 
@@ -1331,21 +1575,20 @@ impl HostHeap {
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::DynamicAsked, 1);
         let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
-        let free = self.free.load(std::sync::atomic::Ordering::Relaxed);
-        let mut take = |n| {
-            if n > free || n >= self.too_long.load(std::sync::atomic::Ordering::Relaxed) {
-                return None;
-            }
-            let first = guard.take(n as usize);
-            if first.is_none() {
-                self.too_long.fetch_min(n, std::sync::atomic::Ordering::Relaxed);
-            }
-            first.map(|index| (self.dynamic_base + index as u32, n))
-        };
-        let preferred = batch_size(n, preferred, free, self.dynamic);
-        let Some((first, n)) = take(preferred).or_else(|| (preferred != n).then(|| take(n)).flatten()) else {
+        let taken = guard.take_batch(n, preferred);
+        let free = guard.free;
+        let used = guard.len - free;
+        let new_peak = used > guard.peak;
+        if new_peak {
+            guard.peak = used;
+        }
+        drop(guard);
+        if new_peak {
+            note_singles_peak(used, self.dynamic);
+        }
+        let Some((first, n)) = taken else {
             static ONCE: std::sync::Once = std::sync::Once::new();
-            ONCE.call_once(|| tracing::warn!(n, "dynamic descriptor slots: no free run, what asked for it is not made"));
+            ONCE.call_once(|| tracing::warn!(n, free, capacity = self.dynamic, "dynamic descriptor slots: no free run"));
             #[cfg(feature = "diagnostics")]
             {
                 use crate::copystat::{C, add};
@@ -1354,13 +1597,11 @@ impl HostHeap {
             }
             return None;
         };
-        drop(guard);
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::DynamicNs, started.elapsed().as_nanos() as u64);
-        self.free.fetch_sub(n, std::sync::atomic::Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
-        drawstat::free_left(self.free.load(std::sync::atomic::Ordering::Relaxed));
-        Some((first, n))
+        drawstat::free_left(free);
+        Some((self.dynamic_base + first, n))
     }
 
     /// Where the `size` bytes at title address `address` (a table's
@@ -1645,22 +1886,20 @@ impl HostHeap {
 
     /// The title slots that hold buffer views.
     pub(crate) fn buffer_slots(&self) -> Vec<u32> {
-        let buffers = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
-        buffers.iter().copied().collect()
+        self.buffers.collect_all()
     }
 
     /// Up to `most` of the title slots that hold buffer views, from slot
     /// `from` up, in order.
     #[cfg(feature = "diagnostics")]
     pub(crate) fn buffer_slots_from(&self, from: u32, most: usize) -> Vec<u32> {
-        let buffers = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
-        buffers.range(from..).take(most).copied().collect()
+        self.buffers.collect_from(from, most)
     }
 
     /// How many title slots hold buffer views.
     #[cfg(feature = "diagnostics")]
     pub(crate) fn buffer_slot_count(&self) -> usize {
-        self.buffers.lock().unwrap_or_else(|e| e.into_inner()).len()
+        self.buffers.count()
     }
 
     /// The title slots whose buffer view was written, or went, since the
@@ -1673,7 +1912,7 @@ impl HostHeap {
     /// [`HostHeap::buffer_changes`] gives.
     #[cfg(feature = "diagnostics")]
     pub(crate) fn buffer_changed(&self, index: u32) -> bool {
-        self.changed.lock().unwrap_or_else(|e| e.into_inner()).contains(&index)
+        self.changed.contains(index)
     }
 
     fn mirrored_buffer(&self, index: u32) -> bool {
@@ -1682,7 +1921,7 @@ impl HostHeap {
         }
         match &self.mirror {
             Some(mirror) => mirror.is_buffer(index),
-            None => self.buffers.lock().unwrap_or_else(|e| e.into_inner()).contains(&index),
+            None => self.buffers.contains(index),
         }
     }
 
@@ -1700,9 +1939,9 @@ impl HostHeap {
         if index >= self.count || self.mirror.as_ref().is_some_and(|m| !m.is_buffer(index)) {
             return;
         }
-        if self.buffers.lock().unwrap_or_else(|e| e.into_inner()).contains(&index) {
+        if self.buffers.contains(index) {
             FREED_SLOTS[1].fetch_add(1, Relaxed);
-            self.changed.lock().unwrap_or_else(|e| e.into_inner()).insert(index);
+            self.changed.insert(index);
         }
     }
 
@@ -1764,11 +2003,7 @@ impl HostHeap {
         // Keep extraction and recycling under the same allocator lock so
         // the next owner can install its resource as soon as it takes the slot.
         let old = guard.take_kept(start, end, self.dynamic_base as usize, &self.kept_dynamic, &self.kept);
-        let given = guard.clear_range_count(start, end);
-        if given > 0 {
-            self.free.fetch_add(given, std::sync::atomic::Ordering::Relaxed);
-            self.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
-        }
+        guard.clear_range_count(start, end);
         drop(guard);
         for resource in old {
             crate::host::retire(resource);
@@ -1831,61 +2066,45 @@ impl HostHeap {
 
     /// Makes slot `index` (a single slot of a list) from `view`, falling back
     /// to a neutral texture or a matching null view. Returns the resource for
-    /// the list to hold. An unavailable upload leaves the slot unpublished.
-    pub(crate) fn make_held(&self, index: u32, view: &View) -> Result<Option<ID3D12Resource>, UploadUnavailable> {
-        #[cfg(feature = "diagnostics")]
-        {
-            crate::nullviews::clear();
-            crate::nullviews::path(crate::nullviews::PATH_LIST);
-        }
-        let at = self.write_cpu(index);
-        let kept = make_shaped(view, at)?;
-        let (stand_in, fallback_shape) = if kept.is_none() {
-            neutral_for(view, at)
-        } else {
-            (None, 0)
-        };
-        self.publish_slot(index);
-        self.set_shift(index, kept.as_ref().map_or(0, |k| k.1));
-        self.set_slot_shape(index, kept.as_ref().map_or(fallback_shape, |k| k.2));
-        let kept = kept.map(|k| k.0);
-        #[cfg(feature = "diagnostics")]
-        self.set_null_why(index, crate::nullviews::last());
-        #[cfg(feature = "diagnostics")]
-        if let Some(Some(resource)) = &kept {
-            crate::host::shown_after_let_go(resource, index, "held by a list");
-        }
-        Ok(kept.flatten().or(stand_in))
+    /// the list to hold and what was published. An upload error publishes nothing.
+    pub(crate) fn make_held(&self, index: u32, view: &View) -> Result<HeldView, UploadUnavailable> {
+        self.make_held_with(index, view, make_shaped)
     }
 
     /// Makes slot `index` (a single slot of a list) from `view`, forcing a
     /// typed buffer UAV to be created as a raw (`DXGI_FORMAT_R32_TYPELESS |
     /// D3D12_BUFFER_UAV_FLAG_RAW`, `UAV_SHAPE | 11`) view so promoted
     /// `RWByteAddressBuffer` bindings never fall back to null.
-    pub(crate) fn make_held_raw_uav(&self, index: u32, view: &View) -> Result<Option<ID3D12Resource>, UploadUnavailable> {
+    pub(crate) fn make_held_raw_uav(&self, index: u32, view: &View) -> Result<HeldView, UploadUnavailable> {
+        self.make_held_with(index, view, make_raw_uav)
+    }
+
+    fn make_held_with(
+        &self,
+        index: u32,
+        view: &View,
+        make: impl FnOnce(&View, D3D12_CPU_DESCRIPTOR_HANDLE) -> MakeResult<(Kept, u32, u8)>,
+    ) -> Result<HeldView, UploadUnavailable> {
         #[cfg(feature = "diagnostics")]
         {
             crate::nullviews::clear();
             crate::nullviews::path(crate::nullviews::PATH_LIST);
         }
         let at = self.write_cpu(index);
-        let kept = make_raw_uav(view, at)?;
-        let (stand_in, fallback_shape) = if kept.is_none() {
-            neutral_for(view, at)
-        } else {
-            (None, 0)
-        };
+        let (kind, (kept, shift, shape)) = HeldViewKind::resolve(view, make(view, at)?, || {
+            let (resource, shape) = neutral_for(view, at);
+            (resource, 0, shape)
+        });
         self.publish_slot(index);
-        self.set_shift(index, kept.as_ref().map_or(0, |k| k.1));
-        self.set_slot_shape(index, kept.as_ref().map_or(fallback_shape, |k| k.2));
-        let kept = kept.map(|k| k.0);
+        self.set_shift(index, shift);
+        self.set_slot_shape(index, shape);
         #[cfg(feature = "diagnostics")]
         self.set_null_why(index, crate::nullviews::last());
         #[cfg(feature = "diagnostics")]
-        if let Some(Some(resource)) = &kept {
+        if kind == HeldViewKind::Made && let Some(resource) = &kept {
             crate::host::shown_after_let_go(resource, index, "held by a list");
         }
-        Ok(kept.flatten().or(stand_in))
+        Ok((kept, kind))
     }
 
     /// Makes slot `index` (as [`HostHeap::make_held`]) a null view of the
@@ -2440,7 +2659,7 @@ impl HostHeap {
             if made.get() != 0 {
                 #[cfg(feature = "diagnostics")]
                 {
-                    let buffer = self.buffers.lock().unwrap_or_else(|e| e.into_inner()).contains(&index);
+                    let buffer = self.buffers.contains(index);
                     let was = made.get();
                     let what = || match view_at(was as u32, (was >> 32) as u32) {
                         _ if was == REMADE_AWAY => "a record that named another texture since".to_string(),
@@ -3079,6 +3298,29 @@ fn unordered_range(base: u64, words: &[u32; 10]) -> Option<(u64, u64)> {
 /// The host resource a slot made by [`make`] views, if any.
 pub(super) type Kept = Option<ID3D12Resource>;
 
+pub(crate) type HeldView = (Kept, HeldViewKind);
+
+/// Classify before substituting the fallback. A neutral texture can have
+/// both a live resource and exactly the shape requested by the shader.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HeldViewKind {
+    Made,
+    DescribedNull,
+    Placeholder,
+}
+
+impl HeldViewKind {
+    pub(crate) fn resolve<T>(view: &View, made: Option<T>, fallback: impl FnOnce() -> T) -> (Self, T) {
+        match made {
+            Some(descriptor) => (Self::Made, descriptor),
+            None if super::stage::of_nothing(view) || matches!(view, View::Constant(0, _) | View::Constant(_, 0)) => {
+                (Self::DescribedNull, fallback())
+            }
+            None => (Self::Placeholder, fallback()),
+        }
+    }
+}
+
 /// An untyped buffer view (`first`, `count` elements of `element` bytes,
 /// `offset` bytes into its host copy: a structured view and its stride, or
 /// the title's raw view and 4) as a raw view: its first dword, its dwords,
@@ -3345,7 +3587,9 @@ pub(crate) fn shape_uav_dimension(shape: u8) -> D3D12_UAV_DIMENSION {
 // Shrink reservations before single-slot requests can fragment the last
 // available bundle runs. Never move the boundary of the guest view heap.
 fn batch_size(min: u32, preferred: u32, free: u32, capacity: u32) -> u32 {
-    if free <= capacity / 4 {
+    // A 48-slot promoted bundle cannot share a 64-slot batch with its
+    // successor. Avoid stranding the tail until that list retires.
+    if min > preferred / 2 || free <= capacity / 4 {
         min
     } else if free <= capacity / 2 {
         min.max(preferred / 2)
@@ -3606,7 +3850,7 @@ fn typeless_as_float(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
     })
 }
 
-/// Ok(None) is a normal refusal. Only an upload failure requires a retry.
+/// Ok(None) allows a fallback for this bind. An upload failure aborts it.
 type MakeResult<T> = Result<Option<T>, UploadUnavailable>;
 type MadeView = (Kept, u32, u8, Option<BufferCopy>);
 
@@ -5093,7 +5337,6 @@ pub(super) fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashSet;
 
     #[test]
     fn view_heap_refuses_missing_cpu_copy_sources_but_samplers_need_none() {
@@ -5143,12 +5386,25 @@ mod tests {
     }
 
     #[test]
+    fn held_view_distinguishes_empty_descriptors_from_failed_creation() {
+        for view in [View::Shader(0, None), View::Unordered(0, 0, None), View::Constant(0, 256), View::Constant(1, 0)] {
+            assert_eq!(HeldViewKind::resolve(&view, None, || 9), (HeldViewKind::DescribedNull, 9));
+        }
+        let mut placed = [0; 16];
+        placed[10] = 0x1000;
+        for view in [View::Shader(1, None), View::Unordered(1, 0, None), View::Placed(false, [3; 14], placed)] {
+            assert_eq!(HeldViewKind::resolve(&view, None, || 9), (HeldViewKind::Placeholder, 9));
+            assert_eq!(HeldViewKind::resolve(&view, Some(10), || panic!("unexpected fallback")), (HeldViewKind::Made, 10));
+        }
+    }
+
+    #[test]
     fn unavailable_mirror_retries_the_same_record_once_per_pass_until_published() {
         use std::sync::atomic::{AtomicU64, Ordering};
 
         let keys = crate::renderopt::Made::new(2);
         let ready = AtomicU64::new(0);
-        let changed = Mutex::default();
+        let changed = AtomicChangeSet::new(64);
         let key = 1u64 << 32 | 7;
         let index = 1;
         let publish = |result| {
@@ -5184,22 +5440,22 @@ mod tests {
 
     #[test]
     fn heap_pass_skips_only_its_own_live_buffer_notification() {
-        let changed = Mutex::default();
+        let changed = AtomicChangeSet::new(64);
         queue_buffer_change(&changed, 1, Some(By::HeapPass));
         queue_buffer_change(&changed, 2, Some(By::Draw));
         queue_buffer_change(&changed, 3, Some(By::Write));
         queue_buffer_change(&changed, 4, Some(By::Drain));
         queue_buffer_change(&changed, 5, None); // Buffer removed.
         queue_buffer_change(&changed, 6, Some(By::HeapPass));
-        assert_eq!(changed.into_inner().unwrap(), HashSet::from([2, 3, 4, 5]));
+        assert_eq!(drain_buffer_changes(&changed), [2, 3, 4, 5]);
     }
 
     #[test]
     fn heap_pass_preserves_concurrent_title_writes_after_taking_changes() {
-        let changed = Mutex::default();
+        let changed = AtomicChangeSet::new(64);
         queue_buffer_change(&changed, 1, Some(By::Write));
-        let taken = std::mem::take(&mut *changed.lock().unwrap());
-        assert_eq!(taken, HashSet::from([1]));
+        let taken = drain_buffer_changes(&changed);
+        assert_eq!(taken, [1]);
 
         let written = std::sync::Barrier::new(2);
         std::thread::scope(|scope| {
@@ -5214,7 +5470,7 @@ mod tests {
                 queue_buffer_change(&changed, index, Some(By::HeapPass));
             }
         });
-        assert_eq!(changed.into_inner().unwrap(), HashSet::from([1, 2, 3]));
+        assert_eq!(drain_buffer_changes(&changed), [1, 2, 3]);
     }
 
     #[test]
@@ -5272,8 +5528,9 @@ mod tests {
         use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
         let mut slots = DynamicSlots::new(66, 0);
-        slots.set_range(63, 1);
-        slots.set_range(65, 1);
+        slots.next = 63;
+        assert_eq!(slots.take(3), Some(63));
+        assert_eq!(slots.clear_range_count(64, 65), 1);
         let kept: Vec<_> = (0..67).map(|i| Mutex::new(Some(i))).collect();
         let bits = [AtomicU64::new(1 << 63), AtomicU64::new(0b11)];
         assert_eq!(slots.take_kept(63, 66, 1, &bits, &kept), [64, 66]);
@@ -5485,6 +5742,80 @@ mod tests {
     }
 
     #[test]
+    fn promoted_bundles_pack_without_tails_and_shader_slots_stay_fixed() {
+        for (size, clamp) in [(PORTABLE_VIEWS, 606_782), (UNCAPPED_VIEWS, 1_703_934)] {
+            assert_eq!(title_end(size), clamp);
+            assert_eq!(clamp + 1 + SINGLES + STAGED, size - 1);
+        }
+        // Keep the fixed views and a permanent memory run live throughout.
+        // 48-slot bundles take exactly 48 slots, no 64-slot batch tails, so
+        // the single slots fill completely before a bundle is refused.
+        let mut slots = DynamicSlots::new(SINGLES, 2);
+        assert_eq!(slots.take(1024), Some(2));
+        let fit = (SINGLES - 1026) / 48;
+        for i in 0..fit {
+            assert_eq!(slots.take_batch(48, 64), Some((1026 + i * 48, 48)));
+        }
+        assert_eq!(slots.free, SINGLES - 1026 - fit * 48);
+        assert!(slots.free < 48);
+        assert_eq!(slots.take_batch(48, 64), None);
+        assert_eq!(slots.clear_range_count(1026, 1026 + fit as usize * 48), fit * 48);
+        assert_eq!(slots.take(slots.free as usize), Some(1026));
+        assert_eq!(slots.take(1), None);
+    }
+
+    #[test]
+    fn default_split_keeps_the_long_standing_staged_region() {
+        assert_eq!((SINGLES, STAGED), (131_072, 262_144));
+        assert_eq!(SINGLES + STAGED, LIST_SLOTS);
+    }
+
+    #[test]
+    fn singles_peak_only_rises() {
+        // Process-wide: other tests may raise it concurrently, never lower it.
+        let (before, capacity) = singles_peak();
+        assert_eq!(capacity, SINGLES);
+        note_singles_peak(before.saturating_sub(1), SINGLES);
+        assert!(singles_peak().0 >= before);
+        note_singles_peak(SINGLES / 2 + 1, SINGLES);
+        assert!(singles_peak().0 >= SINGLES / 2 + 1);
+        assert!(SINGLES_PEAK_EIGHTH.load(std::sync::atomic::Ordering::Relaxed) >= 4);
+    }
+
+    #[test]
+    fn fragmented_bundle_retries_only_after_adjacent_slots_are_returned() {
+        let mut slots = DynamicSlots::new(130, 2);
+        assert_eq!(slots.take(128), Some(2));
+        for _ in 0..100 {
+            assert_eq!(slots.clear_range_count(2, 34), 32);
+            assert_eq!(slots.clear_range_count(66, 98), 32);
+            assert_eq!(slots.free, 64);
+            assert_eq!(slots.take_batch(48, 64), None);
+            assert_eq!(slots.too_long, 48);
+            // Neither hole can span a still-live range. Return only the
+            // neighboring allocation and reuse the newly joined run.
+            assert_eq!(slots.clear_range_count(34, 50), 16);
+            assert_eq!(slots.clear_range_count(34, 50), 0);
+            assert_eq!(slots.take_batch(48, 64), Some((2, 48)));
+            assert_eq!(slots.take(32), Some(66));
+            assert_eq!(slots.free, 0);
+            assert_eq!(slots.take(1), None);
+        }
+    }
+
+    #[test]
+    fn speculative_batch_failure_still_takes_a_smaller_free_run() {
+        let mut slots = DynamicSlots::new(128, 0);
+        assert_eq!(slots.take(128), Some(0));
+        for first in [0, 48, 96] {
+            slots.clear_range_count(first, first + 32);
+        }
+        assert_eq!(slots.take_batch(16, 64), Some((0, 16)));
+        assert_eq!(slots.too_long, 64);
+        assert_eq!(slots.free, 80);
+    }
+
+    #[test]
     fn dynamic_slots_single_and_runs_across_words() {
         let mut s = DynamicSlots::new(130, 2);
         // Fixed slots 0..2 are reserved; first allocation starts at 2.
@@ -5551,70 +5882,146 @@ mod tests {
     }
 
     #[test]
-    fn drain_buffer_changes_retains_capacity_and_caps_spikes() {
-        let changed = Mutex::new(HashSet::new());
-        for i in 0..32u32 {
-            changed.lock().unwrap().insert(i);
+    fn drain_buffer_changes_drains_and_clears_summary_bits() {
+        let changed = AtomicChangeSet::new(10_000);
+        for i in [0u32, 31, 63, 64, 4095, 4096, 9999] {
+            changed.insert(i);
+            assert!(changed.contains(i));
         }
+        assert!(!changed.contains(1));
+        assert!(!changed.contains(10_000));
         let drained = drain_buffer_changes(&changed);
-        assert_eq!(drained.len(), 32);
-        assert!(changed.lock().unwrap().is_empty());
-        assert!(changed.lock().unwrap().capacity() >= 32);
+        assert_eq!(drained, [0, 31, 63, 64, 4095, 4096, 9999]);
+        assert!(!changed.contains(4096));
+        assert!(changed.is_empty());
+        assert!(drain_buffer_changes(&changed).is_empty());
     }
 
     #[test]
     fn mirror_tracks_rewrites_and_reuse_without_losing_adjacent_slots() {
-        let buffers = Mutex::new(std::collections::BTreeSet::new());
-        let changed = Mutex::new(HashSet::new());
+        let buffers = AtomicSlotSet::new(64);
+        let changed = AtomicChangeSet::new(64);
         let mirror = crate::renderopt::Mirror::allocate(0, 64);
         let write = |slot, buffer, by| {
             update_buffer_membership(&buffers, &changed, Some(&mirror), slot, buffer, by);
         };
         write(7, true, Some(By::Write));
         write(8, true, Some(By::Write));
-        assert_eq!(changed.lock().unwrap().len(), 2);
-        changed.lock().unwrap().clear();
+        assert_eq!(drain_buffer_changes(&changed), [7, 8]);
         write(7, true, Some(By::HeapPass));
-        assert!(changed.lock().unwrap().is_empty());
+        assert!(changed.is_empty());
         write(7, true, Some(By::Write));
         assert_eq!(drain_buffer_changes(&changed), [7]);
         write(7, false, None);
         assert!(!mirror.is_buffer(7) && mirror.is_buffer(8));
         assert_eq!(drain_buffer_changes(&changed), [7]);
         write(7, false, None);
-        assert!(changed.lock().unwrap().is_empty());
+        assert!(changed.is_empty());
         write(7, true, Some(By::Write));
         assert!(mirror.is_buffer(7) && mirror.is_buffer(8));
-        assert_eq!(*buffers.lock().unwrap(), std::collections::BTreeSet::from([7, 8]));
+        assert_eq!(buffers.collect_all(), [7, 8]);
         assert_eq!(drain_buffer_changes(&changed), [7]);
     }
 
     #[test]
     fn update_buffer_membership_tracks_transitions_and_heap_pass_without_nesting() {
-        let buffers = Mutex::new(std::collections::BTreeSet::new());
-        let changed = Mutex::new(HashSet::new());
+        let buffers = AtomicSlotSet::new(64);
+        let changed = AtomicChangeSet::new(64);
         // Non-buffer write on empty slot: no change queued.
         update_buffer_membership(&buffers, &changed, None, 7, false, Some(By::Write));
-        assert!(buffers.lock().unwrap().is_empty());
-        assert!(changed.lock().unwrap().is_empty());
+        assert!(buffers.is_empty());
+        assert!(changed.is_empty());
 
         // Buffer write inserts and queues.
         update_buffer_membership(&buffers, &changed, None, 7, true, Some(By::Write));
-        assert!(buffers.lock().unwrap().contains(&7));
-        assert_eq!(changed.lock().unwrap().drain().collect::<Vec<_>>(), [7]);
+        assert!(buffers.contains(7));
+        assert_eq!(drain_buffer_changes(&changed), [7]);
 
         // HeapPass live buffer refresh keeps membership without re-queueing.
         update_buffer_membership(&buffers, &changed, None, 7, true, Some(By::HeapPass));
-        assert!(buffers.lock().unwrap().contains(&7));
-        assert!(changed.lock().unwrap().is_empty());
+        assert!(buffers.contains(7));
+        assert!(changed.is_empty());
 
         // Removal removes from buffers and queues change even when `by` is None.
         update_buffer_membership(&buffers, &changed, None, 7, false, None);
-        assert!(!buffers.lock().unwrap().contains(&7));
-        assert_eq!(changed.lock().unwrap().drain().collect::<Vec<_>>(), [7]);
+        assert!(!buffers.contains(7));
+        assert_eq!(drain_buffer_changes(&changed), [7]);
 
         // Second removal is a no-op.
         update_buffer_membership(&buffers, &changed, None, 7, false, None);
-        assert!(changed.lock().unwrap().is_empty());
+        assert!(changed.is_empty());
+    }
+
+    #[test]
+    fn lock_free_buffer_and_changed_bitsets_are_lossless_under_multithreaded_updates() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        const SLOTS: u32 = 10_000;
+        const THREADS: u32 = 8;
+        const PER_THREAD: u32 = 1_024;
+        let buffers = AtomicSlotSet::new(SLOTS);
+        let changed = AtomicChangeSet::new(SLOTS);
+        let writers_done = AtomicBool::new(false);
+
+        let start = std::sync::Barrier::new(THREADS as usize);
+        let mut drained_total = vec![false; SLOTS as usize];
+        std::thread::scope(|scope| {
+            let drain_handle = scope.spawn(|| {
+                let mut seen = vec![false; SLOTS as usize];
+                while !writers_done.load(Ordering::Acquire) {
+                    for idx in drain_buffer_changes(&changed) {
+                        seen[idx as usize] = true;
+                    }
+                    std::thread::yield_now();
+                }
+                // Final drain after all writers complete must observe every remaining slot.
+                for idx in drain_buffer_changes(&changed) {
+                    seen[idx as usize] = true;
+                }
+                seen
+            });
+
+            let mut handles = Vec::new();
+            for tid in 0..THREADS {
+                let buffers = &buffers;
+                let changed = &changed;
+                let start = &start;
+                handles.push(scope.spawn(move || {
+                    start.wait();
+                    for k in 0..PER_THREAD {
+                        // Interleave threads within the same 64-bit words AND across
+                        // multiple 4096-slot summary words to maximize word-level contention.
+                        let slot = (k * THREADS + tid) % SLOTS;
+                        update_buffer_membership(buffers, changed, None, slot, true, Some(By::Write));
+                        if k % 4 == 0 {
+                            update_buffer_membership(buffers, changed, None, slot, false, None);
+                        }
+                    }
+                }));
+            }
+            for h in handles {
+                h.join().unwrap();
+            }
+            writers_done.store(true, Ordering::Release);
+            drained_total = drain_handle.join().unwrap();
+        });
+
+        let mut expected_live = Vec::new();
+        for tid in 0..THREADS {
+            for k in 0..PER_THREAD {
+                let slot = (k * THREADS + tid) % SLOTS;
+                assert!(drained_total[slot as usize], "lost change notification for slot {slot}");
+                if k % 4 != 0 {
+                    expected_live.push(slot);
+                }
+            }
+        }
+        expected_live.sort_unstable();
+        expected_live.dedup();
+        assert_eq!(buffers.collect_all(), expected_live);
+        assert_eq!(buffers.count(), expected_live.len());
+        assert_eq!(buffers.collect_from(4096, 16), expected_live.iter().copied().filter(|&s| s >= 4096).take(16).collect::<Vec<_>>());
+        assert!(changed.is_empty());
+        assert!(drain_buffer_changes(&changed).is_empty());
     }
 }

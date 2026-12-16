@@ -392,6 +392,109 @@ fn perf_key(mut keys: Vec<KeyState>) -> Vec<KeyState> {
     keys
 }
 
+/// The performance advisor's key (`larp_gpu::overlay::advisor::hotkey`):
+/// a press dismisses the alert shown for the rest of the session, or with
+/// `perf_alerts = always` hides and shows the limiter bar. F11, because F8
+/// cycles the vehicle auto-center (`mnk`, and the pass recorder in
+/// diagnostics builds) and F5, F6, F7, F9 and F10 are taken too. The title
+/// keeps the key when the press did nothing (no alert shown). Only keys the
+/// settings menu left reach it ([`hotkeys_and_menu`]).
+const ALERT_KEY: u8 = 0x7A;
+
+/// The layer's keys, then the settings menu, then the advisor's key: F10's
+/// key rebinding hears F11 first (the advisor shows nothing over the menu
+/// anyway), and the advisor only gets it with the menu closed.
+fn hotkeys_and_menu(
+    pad: PadState,
+    keys: Vec<KeyState>,
+    back: crate::settings::BackPads,
+    chord: bool,
+) -> (PadState, Vec<KeyState>) {
+    let (pad, keys) = menu_input(pad, perf_key(keys), back, chord);
+    (pad, alert_key(keys))
+}
+
+fn alert_key(mut keys: Vec<KeyState>) -> Vec<KeyState> {
+    static HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    static TAKEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let held = keys.iter().any(|k| k.virtual_key == ALERT_KEY);
+    if HELD.swap(held, Ordering::Relaxed) != held && held {
+        TAKEN.store(larp_gpu::overlay::advisor::hotkey(), Ordering::Relaxed);
+    }
+    if held && TAKEN.load(Ordering::Relaxed) {
+        keys.retain(|k| k.virtual_key != ALERT_KEY);
+    }
+    keys
+}
+
+#[test]
+fn the_alert_key_is_the_one_the_alerts_name_and_no_other_hotkey() {
+    assert_eq!(mnk::vk_name(ALERT_KEY), larp_gpu::overlay::advisor::DISMISS_KEY);
+    // F5 to F10 are VODKA's own (on-foot, cursor, first person, vehicle
+    // auto-center, performance panel, settings menu).
+    assert!(!(0x74..=0x79).contains(&ALERT_KEY));
+    // With no alert shown the title keeps the key.
+    let key = |virtual_key| KeyState { virtual_key, ..Default::default() };
+    let kept = alert_key(vec![key(ALERT_KEY), key(b'W')]);
+    assert_eq!(kept.iter().map(|k| k.virtual_key).collect::<Vec<_>>(), [ALERT_KEY, b'W']);
+    assert_eq!(alert_key(Vec::new()).len(), 0);
+}
+
+#[test]
+fn alert_key_waits_for_the_settings_menu() {
+    use larp_gpu::overlay::advisor;
+
+    // The settings, the menu and the advisor are process-wide: a child of
+    // its own.
+    const CHILD: &str = "LARP_TEST_ALERT_KEY_MENU";
+    if std::env::var(CHILD).is_err() {
+        let path = std::env::temp_dir().join(format!("larp-alert-bindings-{}.ini", std::process::id()));
+        std::fs::File::create_new(&path).unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
+            .env(CHILD, "1")
+            .env("LARP_MNK", "1")
+            .env("LARP_MNK_BINDINGS", &path)
+            .output();
+        std::fs::remove_file(path).unwrap();
+        let output = output.unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed;"),
+            "{stdout}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    // `always`: every press the advisor hears hides or shows its bar.
+    let path = std::env::temp_dir().join(format!("larp-alert-key-{}.ini", std::process::id()));
+    std::fs::write(&path, "[picture]\nperf_alerts = always\n").unwrap();
+    crate::settings::load(path.clone());
+    assert_eq!(advisor::mode(), advisor::Mode::Always);
+    let key = |virtual_key| KeyState { virtual_key, ..Default::default() };
+    let press = |keys: &[u8]| {
+        let keys = keys.iter().map(|&vk| key(vk)).collect();
+        let (_, left) = hotkeys_and_menu(PadState::default(), keys, Default::default(), false);
+        hotkeys_and_menu(PadState::default(), Vec::new(), Default::default(), false);
+        left.into_iter().map(|k| k.virtual_key).collect::<Vec<_>>()
+    };
+    // F10 open: F11 is the menu's (its key rebinding hears it), never
+    // the advisor's or the title's.
+    assert_eq!(press(&[0x79]), Vec::<u8>::new());
+    // Tab three times to Controls, then move to the first binding and press Enter.
+    for vk in [0x09; 3].into_iter().chain([0x28; 10]).chain([0x0d]) {
+        assert!(press(&[vk]).is_empty());
+    }
+    assert_eq!(press(&[ALERT_KEY]), Vec::<u8>::new());
+    assert_eq!(mnk::format_binding(mnk::CONTROLS[0].key), advisor::DISMISS_KEY);
+    assert_eq!(advisor::status(), "");
+    // F10 closed: the advisor takes it.
+    assert_eq!(press(&[0x79]), Vec::<u8>::new());
+    assert_eq!(press(&[ALERT_KEY, b'W']), [b'W']);
+    assert!(advisor::status().contains("hidden"), "{}", advisor::status());
+    std::fs::remove_file(path).unwrap();
+}
+
 /// Diagnostics: F6 captures the next frame with its targets
 /// (`larp_gpu::capture::key`); F8, while the pass recorder is on
 /// (`larp_gpu::passrec`), starts or stops its continuous recording. The
@@ -418,8 +521,15 @@ fn record_keys(mut keys: Vec<KeyState>) -> Vec<KeyState> {
     keys
 }
 
+// Adapted from readmet3xt-lab/Beer-by-Foxhound 58ac30e (GPL-3.0-or-later).
+// Require both buttons on one routed pad. Report the held action just like
+// F10 so the menu owns the rising edge and the hold after closing.
+fn menu_chord(pads: &[Option<PadState>; PADS], hid: Option<PadState>) -> bool {
+    pads.iter().chain([&hid]).flatten().any(|pad| pad.buttons & (VIEW | MENU) == (VIEW | MENU))
+}
+
 /// Menu inputs held on the host's pads (joined) and keyboard.
-fn menu_held(pad: &PadState, keys: &[KeyState], back: u32) -> u32 {
+fn menu_held(pad: &PadState, keys: &[KeyState], back: u32, chord: bool) -> u32 {
     use crate::settings as menu;
     // Virtual keys: F10, F7, the arrows, Enter, Escape, Tab, Page Up, Page Down.
     const KEYS: [(u8, u32); 11] = [
@@ -455,7 +565,33 @@ fn menu_held(pad: &PadState, keys: &[KeyState], back: u32) -> u32 {
             held |= action;
         }
     }
+    if chord {
+        held |= menu::TOGGLE;
+    }
     held | back
+}
+
+#[test]
+fn view_and_menu_have_the_same_toggle_edges_as_f10() {
+    use crate::settings::TOGGLE;
+    let pad = |buttons| Some(PadState { buttons, ..Default::default() });
+    let mut pads = [None; PADS];
+    pads[0] = pad(VIEW);
+    assert!(!menu_chord(&pads, pad(MENU)));
+    assert!(menu_chord(&pads, pad(VIEW | MENU)));
+    let both = VIEW | MENU;
+    let mut previous = 0;
+    let edges = [VIEW, MENU, both, both, both, VIEW, both, 0, both].map(|buttons| {
+        pads[0] = pad(buttons);
+        let held = menu_held(&pads[0].unwrap(), &[], 0, menu_chord(&pads, None));
+        let keys = [KeyState { virtual_key: 0x79, ..Default::default() }];
+        let f10 = if buttons == both { &keys[..] } else { &[] };
+        assert_eq!(held, menu_held(&PadState::default(), f10, 0, false));
+        let pressed = held & !previous;
+        previous = held;
+        pressed
+    });
+    assert_eq!(edges, [0, 0, TOGGLE, 0, 0, 0, TOGGLE, 0, TOGGLE]);
 }
 
 fn menu_back_buttons(pads: &[Option<PadState>; PADS], hid: Option<PadState>) -> u32 {
@@ -531,10 +667,10 @@ fn menu_back_sources_remain_distinct() {
     let esc = [KeyState { virtual_key: 0x1B, ..KeyState::default() }];
     let pad = PadState { buttons: B, ..PadState::default() };
     let mut pads = [None; PADS];
-    assert_eq!(menu_held(&PadState::default(), &esc, menu_back_buttons(&pads, None)), menu::BACK);
+    assert_eq!(menu_held(&PadState::default(), &esc, menu_back_buttons(&pads, None), false), menu::BACK);
     pads[0] = Some(pad);
-    assert_eq!(menu_held(&pad, &[], menu_back_buttons(&pads, None)), menu::PAD_BACK);
-    assert_eq!(menu_held(&pad, &esc, menu_back_buttons(&pads, None)), menu::BACK | menu::PAD_BACK);
+    assert_eq!(menu_held(&pad, &[], menu_back_buttons(&pads, None), false), menu::PAD_BACK);
+    assert_eq!(menu_held(&pad, &esc, menu_back_buttons(&pads, None), false), menu::BACK | menu::PAD_BACK);
     pads[2] = Some(pad);
     assert_eq!(menu_back_buttons(&pads, Some(pad)), menu::PAD_BACK * 0b10101);
     pads[0] = None;
@@ -551,12 +687,20 @@ fn filter_menu_input(pad: &mut PadState, keys: &mut Vec<KeyState>, back: u32, cl
 }
 
 /// While the settings menu takes the input the title gets a pad at rest and no keys.
-fn menu_input(mut pad: PadState, mut keys: Vec<KeyState>, back: crate::settings::BackPads) -> (PadState, Vec<KeyState>) {
-    let held = menu_held(&pad, &keys, back.held);
+fn menu_input(
+    mut pad: PadState,
+    mut keys: Vec<KeyState>,
+    back: crate::settings::BackPads,
+    chord: bool,
+) -> (PadState, Vec<KeyState>) {
+    let held = menu_held(&pad, &keys, back.held, chord);
     let anything = !keys.is_empty() || pad.pressed();
     let raw_vks: Vec<u8> = keys.iter().map(|k| k.virtual_key).collect();
     let (taken, closing) = crate::settings::input_with_pad_ids(held, anything, &raw_vks, back.ids);
     filter_menu_input(&mut pad, &mut keys, back.held, closing);
+    if chord && closing & crate::settings::TOGGLE != 0 {
+        pad.buttons &= !(VIEW | MENU);
+    }
     mnk::CLOSING_INPUTS.store(closing, Ordering::Release);
     mnk::MENU_OPEN.store(taken, Ordering::Release);
     mnk::update_pad_cursor(pad.pressed(), !raw_vks.is_empty());
@@ -1744,7 +1888,8 @@ impl Hub {
         } else {
             Default::default()
         };
-        let (pad, keys) = menu_input(host_pad, perf_key(keys), back);
+        let chord = host_pad.buttons & (VIEW | MENU) == (VIEW | MENU) && menu_chord(&pads, hid_ps_pad);
+        let (pad, keys) = hotkeys_and_menu(host_pad, keys, back, chord);
         let events = self.state().poll(&self.devices, pad, keys);
         stats::polled();
         self.deliver(events);

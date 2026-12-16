@@ -11,6 +11,7 @@ The entries through 0.7.3 describe releases of [VODKA](https://github.com/skuza-
 - Place the title's small 2 MiB-aligned memory blocks in shared reservations. Each had one of its own, and Wine and Proton abort the process at about 131,000 of them; the requests also became slower as the blocks piled up. A line in the log now counts the blocks. Adapted from [FinSeifert's VODKA proposal](https://github.com/skuza-oss/vodka/pull/3089).
 - Say more in a crash report when the title or the runtime used a pointer no process can have: which of its top bits are wrong, and where memory near the registers holds the damaged value or the undamaged address, with the words around each.
 - Keep a minidump for every crash of the title, not only the first in a data folder. The title's crash handler could not load the Windows library that names them, so every dump had the same all-zero name and an earlier one was never replaced.
+- Report a crash and close when it damaged the runtime's own memory. The crash report allocated memory, so it crashed too. Under Wine and Proton the game then froze, until its own watchdog ended it with a report that named the watchdog, or until it was closed. A report no longer allocates, and `crashes.log` now exists, empty, from the start of a run. Adapted from [skuzadev's VODKA 0.7.6 change](https://github.com/skuza-oss/vodka/commit/3f1f5ef0b625c9fe0b32136827f2479e39a6f307).
 
 ## 0.7.3 - Zero-rebuild RTX 40 tile fix, all-RTX DLSS 5, streaming & CPU pacing, unified Linux launcher
 

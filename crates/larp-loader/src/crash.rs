@@ -440,7 +440,7 @@ fn diagnostic_read(address: usize, bytes: &mut [u8]) -> bool {
     ok != 0 && copied == bytes.len()
 }
 
-fn diagnostic_bytes<const N: usize>(address: usize) -> Option<[u8; N]> {
+pub(crate) fn diagnostic_bytes<const N: usize>(address: usize) -> Option<[u8; N]> {
     let mut bytes = [0; N];
     diagnostic_read(address, &mut bytes).then_some(bytes)
 }
@@ -659,6 +659,7 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
     for (i, pc) in unwind(*context).into_iter().enumerate() {
         line(format!("  #{i:<2} {}", locate(pc as usize)));
     }
+    crate::bad_pointer::describe(record, context, &mut line);
     if code == EXCEPTION_BREAKPOINT && let Some(index) = crate::tls::title_tls_index() {
         let array: usize;
         // SAFETY: the thread's TLS array pointer, a plain load.
@@ -767,6 +768,17 @@ fn module_of(address: usize) -> Option<String> {
     let path = String::from_utf16_lossy(&path[..len as usize]);
     let name = path.rsplit('\\').next().unwrap_or(&path);
     Some(format!("{name}+{:#x}", address - module as usize))
+}
+
+/// The protection of the memory committed at `address`, `None` where there
+/// is none.
+pub(crate) fn committed_at(address: usize) -> Option<String> {
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, VirtualQuery};
+    // SAFETY: a zeroed MEMORY_BASIC_INFORMATION is valid.
+    let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: reads the address space's bookkeeping, not `address` itself.
+    let n = unsafe { VirtualQuery(address as *const _, &mut info, size_of_val(&info)) };
+    (n != 0 && info.State == MEM_COMMIT).then(|| memory_at(address))
 }
 
 /// What is at `address`, for an access violation there: nothing, memory

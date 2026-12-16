@@ -182,7 +182,13 @@ fn wait_for_free(base: usize, most: Duration) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{Mutex, PoisonError};
+
     use super::*;
+
+    /// Held by each test that enables the recovery, which is for one image at
+    /// a time.
+    static ENABLED: Mutex<()> = Mutex::new(());
 
     const SLOT: usize = size_of::<u64>();
 
@@ -215,6 +221,7 @@ mod tests {
 
     #[test]
     fn recovers_only_the_empty_frame_batch_take() {
+        let _enabled = ENABLED.lock().unwrap_or_else(PoisonError::into_inner);
         // The take's test in a stand-in image, whose pool pointer leads to a
         // pool whose free list the test reads.
         let mut image = vec![0u8; POOL_POINTER + SLOT];
@@ -284,6 +291,72 @@ mod tests {
         // A different image disables it again.
         assert!(!enable_frame_batch_take("other image", base));
         assert!(!recover(&fault, &mut ctx));
+    }
+
+    /// The title's test and `int3`, run for real in a stand-in image: the crash
+    /// handler holds the take until a context is back, and the take then reads
+    /// the pool again.
+    #[test]
+    fn a_take_stopped_at_its_int3_goes_on_once_a_context_is_back() {
+        use windows_sys::Win32::System::Diagnostics::Debug::{
+            AddVectoredExceptionHandler, RemoveVectoredExceptionHandler,
+        };
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READWRITE, PAGE_NOACCESS,
+            PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+
+        let _enabled = ENABLED.lock().unwrap_or_else(PoisonError::into_inner);
+        let pool: [AtomicU64; FREE_HEAD / SLOT + 1] = Default::default();
+        let head = &pool[FREE_HEAD / SLOT];
+        head.store(FREE_NONE, Ordering::SeqCst);
+
+        // push rsi; movabs rsi, EMPTY_RSI; the title's test; pop rsi; ret
+        let mut code = vec![0x56, 0x48, 0xbe];
+        code.extend(EMPTY_RSI.to_le_bytes());
+        let entry = RETEST_RVA - code.len();
+        code.extend(RETEST_CODE);
+        code.extend([0x5e, 0xc3]);
+
+        // SAFETY: a reservation of this test's own, written only where it is
+        // committed, and code that keeps the registers a function must keep.
+        unsafe {
+            let size = POOL_POINTER + SLOT;
+            let image = VirtualAlloc(std::ptr::null(), size, MEM_RESERVE, PAGE_NOACCESS) as usize;
+            assert_ne!(image, 0);
+            let commit = |rva: usize, bytes: &[u8], protect| {
+                let at = (image + rva) as *mut u8;
+                assert!(!VirtualAlloc(at.cast(), bytes.len(), MEM_COMMIT, protect).is_null());
+                at.copy_from_nonoverlapping(bytes.as_ptr(), bytes.len());
+            };
+            commit(entry, &code, PAGE_EXECUTE_READWRITE);
+            commit(BREAK_RVA, &[0xcc], PAGE_EXECUTE_READWRITE);
+            commit(
+                POOL_POINTER,
+                &(pool.as_ptr() as u64).to_le_bytes(),
+                PAGE_READWRITE,
+            );
+            assert!(enable_frame_batch_take(TITLE_HASH, image));
+            let handler = AddVectoredExceptionHandler(1, Some(crate::crash::handler));
+            assert!(!handler.is_null());
+
+            let take: extern "system" fn() -> u64 = std::mem::transmute(image + entry);
+            let before = CAUGHT.load(Ordering::Relaxed);
+            let (early, read) = std::thread::scope(|s| {
+                let take = s.spawn(move || take());
+                std::thread::sleep(Duration::from_millis(50));
+                let early = take.is_finished();
+                head.store(0x1_0000_0002, Ordering::SeqCst);
+                (early, take.join().unwrap())
+            });
+
+            RemoveVectoredExceptionHandler(handler);
+            assert!(!enable_frame_batch_take("other image", image));
+            VirtualFree(image as *mut _, 0, MEM_RELEASE);
+            assert!(!early, "the take went on with the pool empty");
+            assert_eq!(read, 0x1_0000_0002, "the take reads the pool again");
+            assert_eq!(CAUGHT.load(Ordering::Relaxed), before + 1);
+        }
     }
 
     #[test]

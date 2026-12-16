@@ -2,11 +2,19 @@
 //! the default.
 
 use std::ffi::OsString;
+use std::fs::{File, TryLockError};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 
 use crate::policy::ensure_outside_repo;
+
+/// Locked in the data folder while a title runs on it.
+const LOCK: &str = "running.lock";
+/// How long a start waits for a copy that is just closing. Its window is
+/// gone before it has drained its saves and written its pipeline cache.
+const CLOSING: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Default, Clone)]
 pub struct Config {
@@ -38,6 +46,47 @@ impl Config {
     /// Returns `<data>/<sub>`, creating it, after checking that it is outside the source tree.
     pub fn data_subdir(&self, sub: &str) -> Result<PathBuf> {
         subdir(&self.data_dir, sub)
+    }
+
+    /// Takes the data folder for this process, or fails if another process
+    /// has it. The save store removes unfinished versions whenever it lists
+    /// the saves, so a second title would delete what the first is writing.
+    ///
+    /// The folder is free again once the file is closed, which the system
+    /// does for a process that crashed or was killed.
+    pub fn hold_data_dir(&self) -> Result<File> {
+        self.data_subdir("")?;
+        hold(&self.data_dir, CLOSING)
+    }
+}
+
+// Never unlink the lock file. Another process may already have it open.
+fn hold(dir: &Path, patience: Duration) -> Result<File> {
+    let path = dir.join(LOCK);
+    let file = File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&path)
+        .with_context(|| format!("opening {}", path.display()))?;
+    let start = Instant::now();
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(TryLockError::WouldBlock) if start.elapsed() < patience => {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(TryLockError::WouldBlock) => anyhow::bail!(
+                "The game is already running with the data folder {}. Close it first (end vodka.exe if it has no window): two copies can destroy each other's saves.",
+                dir.display()
+            ),
+            // Some network shares have no locks. Starts worked there before.
+            Err(TryLockError::Error(error)) => {
+                tracing::warn!(%error, "data folder: cannot lock {}, do not start the game twice", path.display());
+                return Ok(file);
+            }
+        }
     }
 }
 
@@ -171,5 +220,69 @@ mod tests {
         // `crates` always exists in the workspace; it stands in for a `data`
         // folder next to a binary built into the checkout.
         assert_eq!(portable_dir(&root, "crates"), None);
+    }
+
+    const HOLDER: &str = "VODKA_TEST_HOLD_DATA_DIR";
+
+    /// Holds `dir` in a second process, which runs only the test `name`.
+    fn holder(name: &str, dir: &Path) -> std::process::Child {
+        use std::io::{BufRead, BufReader};
+        use std::process::{Command, Stdio};
+        let test = format!("{}::{name}", module_path!());
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test.split_once("::").unwrap().1, "--nocapture"])
+            .env(HOLDER, dir)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let held = BufReader::new(child.stdout.take().unwrap())
+            .lines()
+            .map_while(Result::ok)
+            .any(|line| line.ends_with("holding"));
+        assert!(held, "the holder ended early: {:?}", child.wait());
+        child
+    }
+
+    #[test]
+    fn a_data_folder_has_one_holder_until_its_process_is_gone() {
+        if let Some(dir) = std::env::var_os(HOLDER) {
+            let _held = hold(Path::new(&dir), Duration::ZERO).unwrap();
+            println!("holding");
+            // Until killed, or the parent is gone.
+            let _ = std::io::stdin().read_line(&mut String::new());
+            return;
+        }
+        let data = Scratch::new("held");
+        let mut first = holder(
+            "a_data_folder_has_one_holder_until_its_process_is_gone",
+            &data.0,
+        );
+        let refused = hold(&data.0, Duration::from_millis(200))
+            .unwrap_err()
+            .to_string();
+        assert!(refused.contains("already running"), "{refused}");
+        assert!(refused.contains(&data.0.display().to_string()), "{refused}");
+        assert!(
+            first.try_wait().unwrap().is_none(),
+            "the refusal left the first alone"
+        );
+
+        first.kill().unwrap();
+        first.wait().unwrap();
+        hold(&data.0, CLOSING).expect("free once its holder was killed");
+    }
+
+    #[test]
+    fn a_start_waits_for_a_copy_that_is_closing() {
+        let data = Scratch::new("closing");
+        let first = hold(&data.0, Duration::ZERO).unwrap();
+        assert!(hold(&data.0, Duration::ZERO).is_err());
+        let closing = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            drop(first);
+        });
+        hold(&data.0, CLOSING).unwrap();
+        closing.join().unwrap();
     }
 }

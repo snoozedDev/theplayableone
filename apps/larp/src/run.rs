@@ -24,6 +24,12 @@ pub fn run(
     // A title that relaunched itself: the old process must be gone first.
     larp_hle::modules::lifecycle::wait_for_previous();
     let cfg = larp_core::Config::load()?;
+    if execute {
+        // Some Proton builds lose stderr, so the log says it too.
+        let held = cfg.hold_data_dir().inspect_err(|e| tracing::error!("data folder: {e:#}"))?;
+        // Held until the process ends: title threads outlive this function.
+        std::mem::forget(held);
+    }
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
     let mut prepared = larp_loader::prepare(&original)?;
     let hash = prepared.original_hash.to_hex();

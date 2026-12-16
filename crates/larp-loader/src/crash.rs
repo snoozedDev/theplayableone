@@ -468,27 +468,27 @@ fn diagnostic_read(address: usize, bytes: &mut [u8]) -> bool {
     ok != 0 && copied == bytes.len()
 }
 
-fn diagnostic_bytes<const N: usize>(address: usize) -> Option<[u8; N]> {
+pub(crate) fn diagnostic_bytes<const N: usize>(address: usize) -> Option<[u8; N]> {
     let mut bytes = [0; N];
     diagnostic_read(address, &mut bytes).then_some(bytes)
 }
 
 // The faulting thread may hold the allocator lock. Format into fixed
 // storage, keeping a complete UTF-8 prefix if a diagnostic is too long.
-struct Text<const N: usize> {
+pub(crate) struct Text<const N: usize> {
     bytes: [u8; N],
     len: usize,
 }
 
 impl<const N: usize> Text<N> {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             bytes: [0; N],
             len: 0,
         }
     }
 
-    fn as_str(&self) -> &str {
+    pub(crate) fn as_str(&self) -> &str {
         std::str::from_utf8(&self.bytes[..self.len]).unwrap_or_default()
     }
 }
@@ -525,11 +525,12 @@ impl<const N: usize> From<&str> for Text<N> {
 
 macro_rules! fixed {
     ($size:expr, $($args:tt)*) => {{
-        let mut text = Text::<$size>::new();
-        let _ = write!(text, $($args)*);
+        let mut text = $crate::crash::Text::<$size>::new();
+        let _ = std::fmt::Write::write_fmt(&mut text, format_args!($($args)*));
         text
     }};
 }
+pub(crate) use fixed;
 
 /// Up to one x86 instruction, without probing beyond the faulting page.
 fn instruction_bytes(at: usize) -> Text<45> {
@@ -860,6 +861,7 @@ fn report_details(
     walk_frames(*context, low, high, |i, pc| {
         line(fixed!(850, "  #{i:<2} {}", location(pc as usize)).as_str());
     });
+    crate::bad_pointer::describe(record, context, &mut *line);
     if code == EXCEPTION_BREAKPOINT
         && let Some(index) = crate::tls::title_tls_index()
     {
@@ -1003,6 +1005,17 @@ fn module_of(address: usize) -> Option<Text<820>> {
     }
     let _ = write!(text, "+{:#x}", address.wrapping_sub(module as usize));
     Some(text)
+}
+
+/// The protection of the memory committed at `address`, `None` where there
+/// is none.
+pub(crate) fn committed_at(address: usize) -> Option<Text<900>> {
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, VirtualQuery};
+    // SAFETY: a zeroed MEMORY_BASIC_INFORMATION is valid.
+    let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: reads the address space's bookkeeping, not `address` itself.
+    let n = unsafe { VirtualQuery(address as *const _, &mut info, size_of_val(&info)) };
+    (n != 0 && info.State == MEM_COMMIT).then(|| memory_at(address))
 }
 
 /// What is at `address`, for an access violation there: nothing, memory
@@ -1277,7 +1290,7 @@ mod report_tests {
             return;
         };
         larp_core::logging::init();
-        log_crashes_to(path.into());
+        log_crashes_to(path.clone().into());
         note_title_output("first\nsecond");
         let image = throw_image(&[(".J", 0)]);
         let value = 0x8007_000e_u32;
@@ -1307,6 +1320,39 @@ mod report_tests {
             // SAFETY: all pointers refer to live records and context above.
             unsafe { report_unhandled(&info) };
             assert_eq!(ALLOCS.replace(None), Some(0), "exception {code:#x}");
+        }
+
+        // A damaged pointer adds lines of its own (see `bad_pointer`).
+        let object = 7u64;
+        let good = &raw const object as u64;
+        let bad = good | 1 << 51;
+        let holder = [0x1111, bad, 0x2222];
+        record.ExceptionCode = EXCEPTION_ACCESS_VIOLATION;
+        record.ExceptionInformation[0] = 0;
+        record.ExceptionInformation[1] = usize::MAX;
+        context.Rax = bad;
+        context.Rsi = holder.as_ptr() as u64;
+        let info = EXCEPTION_POINTERS {
+            ExceptionRecord: &mut record,
+            ContextRecord: &mut context,
+        };
+        ALLOCS.set(Some(0));
+        // SAFETY: as above.
+        unsafe { report_unhandled(&info) };
+        assert_eq!(ALLOCS.replace(None), Some(0), "damaged pointer");
+        let log = std::fs::read_to_string(&path).unwrap();
+        let from = log.rfind("larp: unhandled exception").unwrap();
+        let wanted = [
+            format!("\n  rax is the address {good:#x} (read-write) with bit 51 set\n"),
+            format!(
+                "\n    memory at rsi+0x8 ({:#x}) holds the same damaged value\n",
+                context.Rsi + 8
+            ),
+            format!(" 0x1111 {bad:#x} 0x2222 "),
+            "\n  title said: first\n  title said: second\n".to_owned(),
+        ];
+        for text in wanted {
+            assert!(log[from..].contains(&text), "{text:?} is not in {log}");
         }
     }
 

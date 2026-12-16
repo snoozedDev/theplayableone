@@ -66,8 +66,8 @@ const MOST: u64 = 32 << 20;
 const STEP: u64 = 64 << 10;
 /// Let buffers made every frame keep reusing the spare under pressure.
 const SPARE_IDLE_MS: u64 = 5_000;
-/// VGLALALA's vodka-rdna 9cd83d07: one sweep interval past the budget.
-const OVER_BUDGET_IDLE_MS: u64 = 1_000;
+/// VGLALALA's vodka-rdna 9cd83d07: one sweep interval near the budget or past it.
+const NEAR_BUDGET_IDLE_MS: u64 = 1_000;
 
 /// A heap's size for [`Kind::CardTilesFixed`]. Port of the standalone
 /// fixed-heap sizing of LarpCity PR #5692 (commit `15e0c686`), without the
@@ -690,8 +690,8 @@ fn release(kind: Kind, released: Option<Heap>) {
 }
 
 fn card_spare_idle_ms(f: crate::cardmem::Figures, tight: bool) -> Option<u64> {
-    if f.over_budget() {
-        Some(OVER_BUDGET_IDLE_MS)
+    if f.near_budget() {
+        Some(NEAR_BUDGET_IDLE_MS)
     } else if tight && f.budget != 0 && f.used >= f.target() {
         Some(SPARE_IDLE_MS)
     } else {
@@ -874,15 +874,18 @@ mod tests {
     }
 
     #[test]
-    fn only_over_budget_cards_use_the_short_spare_timeout() {
+    fn only_cards_near_their_budget_use_the_short_spare_timeout() {
         use crate::cardmem::Figures;
         for (budget, tight) in [(7_u64 << 30, true), (16 << 30, false)] {
             let f = Figures { budget, system: budget, used: 0 };
             let normal = tight.then_some(SPARE_IDLE_MS);
             assert_eq!(card_spare_idle_ms(Figures { used: f.target() - 1, ..f }, tight), None);
             assert_eq!(card_spare_idle_ms(Figures { used: f.target(), ..f }, tight), normal);
-            assert_eq!(card_spare_idle_ms(Figures { used: budget, ..f }, tight), normal);
-            assert_eq!(card_spare_idle_ms(Figures { used: budget + 1, ..f }, tight), Some(OVER_BUDGET_IDLE_MS));
+            let middle = f.target() + (budget - f.target()) / 2;
+            assert_eq!(card_spare_idle_ms(Figures { used: middle, ..f }, tight), normal);
+            for used in [middle + 1, budget, budget + 1] {
+                assert_eq!(card_spare_idle_ms(Figures { used, ..f }, tight), Some(NEAR_BUDGET_IDLE_MS));
+            }
         }
         assert_eq!(card_spare_idle_ms(Figures { budget: 0, system: 0, used: 1 }, true), None);
     }
@@ -892,7 +895,7 @@ mod tests {
         for kind in [Kind::Card, Kind::Upload, Kind::ReadBack, Kind::Shared, Kind::CardTilesFixed] {
             assert_eq!(CARD_KINDS.contains(&kind), kind.on_card());
         }
-        for idle in [SPARE_IDLE_MS, OVER_BUDGET_IDLE_MS] {
+        for idle in [SPARE_IDLE_MS, NEAR_BUDGET_IDLE_MS] {
             let cold = 1_000 + idle;
             let trim = |growth, empty, since, now| trim_card_spare(growth, empty, since, now, idle);
             assert!(!trim(Growth::Ready, true, None, 20_000));

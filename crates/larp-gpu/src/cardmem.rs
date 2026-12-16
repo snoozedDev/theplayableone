@@ -126,16 +126,24 @@ impl Figures {
         self.budget.saturating_sub((self.budget / 32).max(MARGIN_LEAST))
     }
 
-    /// Respect a lower launch budget. A zero DXGI budget gives no usable limit.
-    pub(crate) fn over_budget(&self) -> bool {
-        self.budget != 0 && self.used > self.budget
+    /// Whether the card is full or nearly so: the use is past the middle of
+    /// the margin between the target and the budget. Not `used > budget`:
+    /// under Proton on NVIDIA the system's budget is the process's own use
+    /// plus what is free on the card, so the use stays at or under it however
+    /// full the card is. Respects a lower launch budget; a zero DXGI budget
+    /// gives no usable limit.
+    /// (Marukooh's VODKA #3277.)
+    pub(crate) fn near_budget(&self) -> bool {
+        let target = self.target();
+        self.budget != 0 && self.used > target + (self.budget - target) / 2
     }
 
     /// Adapted from Testgithub-cpu's VODKA #1377. Keep the nearest band
-    /// whole within the margin. Past the budget, allow both near-band
-    /// drops as in VGLALALA's vodka-rdna 9cd83d07, even without refusals.
+    /// whole in the first half of the margin. Nearer the budget, allow both
+    /// near-band drops as in VGLALALA's vodka-rdna 9cd83d07, even without
+    /// refusals.
     fn pressure_floor(&self) -> u32 {
-        if self.over_budget() {
+        if self.near_budget() {
             MOST_PRESSURE
         } else if self.budget != 0 && self.used > self.target() {
             CARD_OVER_MOST
@@ -332,8 +340,8 @@ pub(crate) struct Sample {
 }
 
 pub(crate) const MOST_PRESSURE: u32 = 4;
-/// The most the card past its target but within budget asks for (far and middle
-/// bands thinned, the nearest whole).
+/// The most the card past its target but not [near its budget](Figures::near_budget)
+/// asks for (far and middle bands thinned, the nearest whole).
 const CARD_OVER_MOST: u32 = 2;
 const RAISE_FRAMES: u32 = 8;
 const LOWER_FRAMES: u32 = 450;
@@ -479,7 +487,7 @@ pub(crate) fn pressure_tick(frame: u64) {
             refused,
             shortage,
             card_over = card_floor != 0,
-            card_over_budget = card_floor == MOST_PRESSURE,
+            card_near_budget = card_floor == MOST_PRESSURE,
             "streaming pressure: far streamed textures thinned to level {level} of {MOST_PRESSURE} (0: as the title \
              chooses); the nearest keep their detail longest"
         );
@@ -977,14 +985,17 @@ mod tests {
     }
 
     #[test]
-    fn only_usage_past_a_valid_budget_can_thin_near_bands_without_refusals() {
+    fn only_usage_near_a_valid_budget_can_thin_near_bands_without_refusals() {
         for budget in [EIGHT_GB_BUDGET, 16 * GIB] {
             let f = Figures { budget, system: budget, used: 0 };
+            let middle = f.target() + (budget - f.target()) / 2;
             for (used, floor) in [
                 (0, 0),
                 (f.target(), 0),
                 (f.target() + 1, 2),
-                (budget, 2),
+                (middle, 2),
+                (middle + 1, 4),
+                (budget, 4),
                 (budget + 1, 4),
             ] {
                 assert_eq!(Figures { used, ..f }.pressure_floor(), floor);
@@ -1005,10 +1016,28 @@ mod tests {
                 assert_eq!(p.step(over), Some(level));
             }
             assert!(run(&mut p, over, 10_000).is_empty());
-            let margin = Sample { card_floor: Figures { used: f.budget, ..f }.pressure_floor(), ..CALM };
+            let margin = Sample { card_floor: Figures { used: f.target() + 1, ..f }.pressure_floor(), ..CALM };
             assert_eq!(run(&mut p, margin, LOWER_FRAMES * 3), [3, 2]);
             assert_eq!(run(&mut p, CALM, LOWER_FRAMES * 2), [1, 0]);
         }
+    }
+
+    /// Figures as vkd3d-proton gives them on NVIDIA: the budget is the
+    /// process's own use plus what is free on the card, so the use cannot
+    /// pass it.
+    #[test]
+    fn a_full_card_reaches_the_most_pressure_under_proton() {
+        let card = |used: u64, free: u64| Figures { budget: used + free, system: used + free, used };
+        for used in [7198 << 20, 12 * GIB, 22 * GIB] {
+            let mut p = Pressure::default();
+            let full = Sample { card_floor: card(used, 0).pressure_floor(), ..CALM };
+            assert_eq!(run(&mut p, full, RAISE_FRAMES * 4), [1, 2, 3, 4]);
+            // With 4 GB free the card asks for nothing, and the levels unwind.
+            let room = Sample { card_floor: card(used, 4 * GIB).pressure_floor(), ..CALM };
+            assert_eq!(run(&mut p, room, LOWER_FRAMES * 4), [3, 2, 1, 0]);
+        }
+        // The last sample before the freeze in skuza-oss/vodka#2427.
+        assert_eq!(card(7198 << 20, 7 << 20).pressure_floor(), MOST_PRESSURE);
     }
 
     #[test]

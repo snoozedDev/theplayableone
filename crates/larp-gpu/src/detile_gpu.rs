@@ -82,7 +82,7 @@ static SCRATCH: Mutex<ScratchPool<ID3D12Resource>> = Mutex::new(ScratchPool::new
 
 fn arena_limit_for(tight: bool, figures: Option<(crate::cardmem::Figures, u64)>) -> usize {
     match figures {
-        Some((f, _)) if f.over_budget() => 1,
+        Some((f, _)) if f.near_budget() => 1,
         Some((f, _)) if f.budget != 0 && f.used > f.target() => {
             if tight { 1 } else { 2 }
         }
@@ -188,14 +188,16 @@ fn output_buffer_in<T: Clone>(
 }
 
 /// Releases idle scratch arenas beyond the warm reserve (or all idle arenas
-/// when VRAM is over budget). Called periodically off the hot streaming path.
+/// when VRAM is near its budget). Called periodically off the hot streaming path.
 pub(crate) fn trim_idle() {
-    let figures = crate::cardmem::figures();
-    let over_budget = figures.is_some_and(|f| f.over_budget());
     let limit = current_arena_limit();
-    let keep = if over_budget { 0 } else { 1 };
+    let keep = idle_arenas_kept(crate::cardmem::figures());
     let dropped = trim_idle_in(&SCRATCH, crate::host::now_ms(), limit, keep, SCRATCH_IDLE_MS);
     drop(dropped);
+}
+
+fn idle_arenas_kept(figures: Option<crate::cardmem::Figures>) -> usize {
+    if figures.is_some_and(|f| f.near_budget()) { 0 } else { 1 }
 }
 
 fn trim_idle_in<T>(
@@ -710,7 +712,14 @@ mod tests {
         assert_eq!(arena_limit_for(true, Some((Figures { used: threshold + 1, ..f }, threshold))), 2);
         assert_eq!(arena_limit_for(true, Some((Figures { used: f.target() + 1, ..f }, threshold))), 1);
         assert_eq!(arena_limit_for(false, Some((Figures { used: f.target() + 1, ..f }, threshold))), 2);
-        assert_eq!(arena_limit_for(false, Some((Figures { used: f.budget + 1, ..f }, threshold))), 1);
+        assert_eq!(idle_arenas_kept(None), 1);
+        assert_eq!(idle_arenas_kept(Some(Figures { used: f.target() + 1, ..f })), 1);
+        assert_eq!(idle_arenas_kept(Some(Figures { budget: 0, system: 0, used: 1 })), 1);
+        // A full card under Proton: the use reaches the budget and no further.
+        for used in [f.budget, f.budget + 1] {
+            assert_eq!(arena_limit_for(false, Some((Figures { used, ..f }, threshold))), 1);
+            assert_eq!(idle_arenas_kept(Some(Figures { used, ..f })), 0);
+        }
 
         let pool = Mutex::new(ScratchPool::new());
         let a = output_buffer_in(&pool, SCRATCH_BYTES, 1, 3, Some).unwrap();
@@ -724,7 +733,7 @@ mod tests {
         let dropped = trim_idle_in(&pool, 1_000 + SCRATCH_IDLE_MS, 3, 1, SCRATCH_IDLE_MS);
         assert_eq!(dropped.len(), 2);
         assert_eq!(pool.lock().unwrap().arenas.len(), 1);
-        // Over-budget (keep=0) drops even the warm arena immediately.
+        // Near the budget (keep=0) drops even the warm arena immediately.
         let dropped = trim_idle_in(&pool, 2_000 + SCRATCH_IDLE_MS, 1, 0, SCRATCH_IDLE_MS);
         assert_eq!(dropped.len(), 1);
         assert!(pool.lock().unwrap().arenas.is_empty());

@@ -13,8 +13,11 @@
 //! another word: the damaged value a copy of the register saved on the
 //! stack, the undamaged address another reference to the same object. The
 //! code at the fault says which place it loaded from.
+//!
+//! Nothing here may allocate: see `crash::Show`.
 
-use crate::crash::{committed_at, diagnostic_bytes};
+use crate::crash::{Show, committed_at, diagnostic_bytes};
+use std::fmt;
 use windows_sys::Win32::Foundation::EXCEPTION_ACCESS_VIOLATION;
 use windows_sys::Win32::System::Diagnostics::Debug::{CONTEXT, EXCEPTION_RECORD};
 
@@ -53,7 +56,7 @@ fn registers(c: &CONTEXT) -> [(&'static str, u64); 16] {
 
 /// The address `value` was before its top bits changed, if it is
 /// non-canonical and memory is committed at its low 47 bits.
-fn repaired(value: u64) -> Option<(u64, String)> {
+fn repaired(value: u64) -> Option<(u64, impl fmt::Display)> {
     let low = value & USER;
     // All ones above: an address of the system's half, canonical.
     if value == low || value >> 47 == u64::MAX >> 47 || low < LOWEST {
@@ -88,7 +91,11 @@ fn find(registers: &[(&'static str, u64)], value: u64) -> Option<(&'static str, 
 /// register that holds a damaged pointer. Nothing for a non-canonical value
 /// that is no address in its low bits either: that register holds something
 /// else.
-pub(crate) fn describe(record: &EXCEPTION_RECORD, context: &CONTEXT, mut line: impl FnMut(String)) {
+pub(crate) fn describe(
+    record: &EXCEPTION_RECORD,
+    context: &CONTEXT,
+    mut line: impl FnMut(fmt::Arguments<'_>),
+) {
     if record.ExceptionCode != EXCEPTION_ACCESS_VIOLATION
         || record.ExceptionInformation[1] != usize::MAX
     {
@@ -100,12 +107,14 @@ pub(crate) fn describe(record: &EXCEPTION_RECORD, context: &CONTEXT, mut line: i
             continue;
         };
         let top = value ^ low;
-        let set = if top.is_power_of_two() {
-            format!("bit {}", top.trailing_zeros())
-        } else {
-            format!("the bits {top:#x}")
-        };
-        line(format!(
+        let set = Show(|f| {
+            if top.is_power_of_two() {
+                write!(f, "bit {}", top.trailing_zeros())
+            } else {
+                write!(f, "the bits {top:#x}")
+            }
+        });
+        line(format_args!(
             "  {name} is the address {low:#x} ({protect}) with {set} set"
         ));
         // Both, always: a saved copy of the damaged value must not hide that
@@ -115,7 +124,7 @@ pub(crate) fn describe(record: &EXCEPTION_RECORD, context: &CONTEXT, mut line: i
             (find(&registers, low), "holds the undamaged address now"),
         ];
         if places.iter().all(|(found, _)| found.is_none()) {
-            line(format!(
+            line(format_args!(
                 "    neither value is within {REACH:#x} bytes of an address in a register now"
             ));
         }
@@ -124,16 +133,17 @@ pub(crate) fn describe(record: &EXCEPTION_RECORD, context: &CONTEXT, mut line: i
                 continue;
             };
             let at = base + offset;
-            line(format!("    memory at {from}+{offset:#x} ({at:#x}) {says}"));
+            line(format_args!(
+                "    memory at {from}+{offset:#x} ({at:#x}) {says}"
+            ));
             let first = at.saturating_sub(BEFORE * size_of::<u64>());
-            let mut words = String::new();
-            for i in 0..SHOWN {
-                match word(first + i * size_of::<u64>()) {
-                    Some(word) => words.push_str(&format!(" {word:#x}")),
-                    None => words.push_str(" unreadable"),
-                }
-            }
-            line(format!("    the words from {first:#x}:{words}"));
+            let words = Show(|f| {
+                (0..SHOWN).try_for_each(|i| match word(first + i * size_of::<u64>()) {
+                    Some(word) => write!(f, " {word:#x}"),
+                    None => f.write_str(" unreadable"),
+                })
+            });
+            line(format_args!("    the words from {first:#x}:{words}"));
         }
     }
 }
@@ -189,7 +199,7 @@ mod tests {
         record.ExceptionCode = EXCEPTION_ACCESS_VIOLATION;
         record.ExceptionInformation[1] = address;
         let mut lines = Vec::new();
-        describe(&record, context, |l| lines.push(l));
+        describe(&record, context, |l| lines.push(l.to_string()));
         lines
     }
 
@@ -333,7 +343,7 @@ mod tests {
             return 0;
         }
         let mut lines = Vec::new();
-        describe(record, context, |l| lines.push(l));
+        describe(record, context, |l| lines.push(l.to_string()));
         CAUGHT.set(Some(lines));
         context.Rip += LOAD.len() as u64;
         -1

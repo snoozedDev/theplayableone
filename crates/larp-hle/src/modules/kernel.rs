@@ -734,7 +734,42 @@ mod host {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_game_language, title_log_lines, write_locale_wide};
+    use super::{
+        ERROR_MOD_NOT_FOUND, FreeLibrary, GetProcAddress, LoadLibraryW, parse_game_language,
+        title_log_lines, write_locale_wide,
+    };
+
+    fn title_load(dll: &str) -> *mut std::ffi::c_void {
+        let name: Vec<u16> = dll.encode_utf16().chain(Some(0)).collect();
+        LoadLibraryW(name.as_ptr())
+    }
+
+    /// The steps the title's crash handler takes to name a minidump.
+    #[test]
+    fn the_crash_handler_gets_a_new_dump_name_each_time() {
+        let rpcrt4 = title_load("rpcrt4.dll");
+        assert!(!rpcrt4.is_null(), "the title was refused rpcrt4.dll");
+        let create = GetProcAddress(rpcrt4, c"UuidCreate".as_ptr().cast());
+        assert!(!create.is_null());
+        // SAFETY: `RPC_STATUS UuidCreate(UUID*)`; a UUID is 16 bytes.
+        let create: extern "system" fn(*mut u128) -> i32 = unsafe { std::mem::transmute(create) };
+        let mut ids = [0u128; 2];
+        for id in &mut ids {
+            assert_eq!(create(id), 0);
+            assert_ne!(*id, 0);
+        }
+        assert_ne!(ids[0], ids[1]);
+        FreeLibrary(rpcrt4);
+    }
+
+    #[test]
+    fn host_dlls_outside_the_policy_stay_refused() {
+        for dll in ["wininet.dll", "urlmon", r"C:\Windows\System32\wininet.dll"] {
+            assert!(title_load(dll).is_null(), "{dll}");
+            let error = std::io::Error::last_os_error().raw_os_error();
+            assert_eq!(error, Some(ERROR_MOD_NOT_FOUND as i32), "{dll}");
+        }
+    }
 
     #[test]
     fn title_log_separates_loader_like_continuations() {

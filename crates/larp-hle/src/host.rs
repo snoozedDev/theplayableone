@@ -46,6 +46,9 @@ impl Default for HostPolicy {
             "iphlpapi.dll",
             // The title's crash handler writes minidumps with it (loaded by name).
             "dbghelp.dll",
+            // It names each one with `UuidCreate` (loaded by name). Without
+            // that every dump has the same name, and only the first is kept.
+            "rpcrt4.dll",
             // Same APIs as the console's (XAudio2 ordinal 1 is XAudio2Create
             // on both); Media Foundation reads local media files.
             "xaudio2_9.dll",

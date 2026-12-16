@@ -11925,6 +11925,108 @@ mod tests {
         assert_eq!(state.bundle_slots.run(7, 2), Some(41));
     }
 
+    /// A list whose singles are used up and whose bundle left slots over: its
+    /// next single comes from the bundle's tail.
+    #[cfg(windows)]
+    fn with_only_a_bundle_tail(heap_key: usize, host: &crate::descriptor::host::HostHeap) -> State {
+        let mut state = State::default();
+        for _ in 0..SINGLES_AT_ONCE {
+            state.single(heap_key, host).unwrap();
+        }
+        state.bundle_run(heap_key, host, BUNDLE_SLOTS_AT_ONCE - 16).unwrap();
+        assert!(state.singles.remaining.is_empty());
+        assert_eq!(state.bundle_slots.remaining.len(), 16);
+        state
+    }
+
+    /// The slots a frame's lists share are a ring. Where a list's bundle lies
+    /// past the ring's end from its singles, a refused view once made all the
+    /// slots between the two the list's own, other lists' among them.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires an isolated D3D12 device and buffer registry"]
+    fn refused_view_in_a_bundle_tail_takes_no_slot_of_another_list() {
+        use crate::shadow::first_upload_tests::{refuse_once, with_object};
+
+        // No registered heap has this key: dropping a list gives nothing back.
+        const HEAP: usize = 7;
+        crate::host::host().expect("D3D12 device");
+        let host = crate::descriptor::host::HostHeap::new(false, 32).expect("view heap");
+        // Leave the ring with every slot free and its next one a batch of
+        // singles before its end.
+        let first = host.dynamic(1).unwrap();
+        let end = std::iter::from_fn(|| host.dynamic(1)).last().unwrap() + 1;
+        host.release(first, end - first);
+        let before = end - first - SINGLES_AT_ONCE;
+        assert_eq!(host.dynamic(before), Some(first));
+        host.release(first, before);
+
+        let mut list = with_only_a_bundle_tail(HEAP, &host);
+        assert_eq!(list.singles.remaining, end..end);
+        assert_eq!(list.bundle_slots.remaining.end, first + BUNDLE_SLOTS_AT_ONCE);
+        let mut other = State::default();
+        let others: Vec<u32> = (0..SINGLES_AT_ONCE).map(|_| other.single(HEAP, &host).unwrap()).collect();
+
+        let tail = list.bundle_slots.remaining.clone();
+        with_object(|bytes| {
+            let address = (bytes.as_ptr() as u64).next_multiple_of(256);
+            let view = View::Constant(address, 256);
+            assert!(refuse_once(|| list.held_view(HEAP, &host, &view)).is_err());
+        });
+        // Through the tail and into batches taken after it.
+        let slots: Vec<u32> = (0..40).map(|_| list.single(HEAP, &host).unwrap()).collect();
+        assert_eq!(slots[0], tail.start);
+        let own = |slot: u32| list.dynamic.iter().any(|&(_, first, n)| (first..first + n).contains(&slot));
+        let theirs = slots.iter().filter(|slot| others.contains(slot)).count();
+        let untaken = slots.iter().filter(|&&slot| !own(slot) && !others.contains(&slot)).count();
+        assert_eq!((theirs, untaken), (0, 0), "slots of the other list, slots of no list");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires an isolated D3D12 device and buffer registry"]
+    fn refused_promoted_view_leaves_its_bundle_tail_slot_to_the_retry() {
+        use crate::shadow::first_upload_tests::{refuse_once, with_object};
+
+        const HEAP: usize = 7;
+        const TYPED_BUFFER: u8 = 10;
+        let list = crate::host::host().expect("D3D12 device").new_list().unwrap();
+        let mut record = [0u64; 4];
+        let handle = record.as_mut_ptr() as u64;
+        let mut heap = crate::descriptor::test_view_heap();
+        heap.start = handle;
+        let host = heap.host().unwrap();
+        let mut state = with_only_a_bundle_tail(HEAP, host);
+        with_object(|bytes| {
+            let address = (bytes.as_ptr() as u64).next_multiple_of(256);
+            // A 4096-byte buffer the title placed, and a view of 64 floats of it.
+            let mut resource = [0u32; 14];
+            (resource[0], resource[4]) = (D3D12_RESOURCE_DIMENSION_BUFFER.0 as u32, 4096);
+            let mut desc = [0u32; 16];
+            desc[0] = windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_FLOAT.0 as u32;
+            desc[1] = D3D12_SRV_DIMENSION_BUFFER.0 as u32;
+            desc[2] = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            desc[6] = 64;
+            (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);
+            crate::descriptor::create_placed_srv(std::ptr::null_mut(), &resource, &desc, handle);
+            state.set_table(false, 0, handle);
+
+            let tail = state.bundle_slots.remaining.clone();
+            let mut resolve = || {
+                let found = state.promoted_table_view_slot(
+                    &list, host, &heap, HEAP, false, false, 0, 0, TYPED_BUFFER, ResourceType::Srv,
+                );
+                (found, state.bundle_slots.remaining.clone())
+            };
+            for _ in 0..3 {
+                assert_eq!(refuse_once(&mut resolve), (None, tail.clone()));
+            }
+            assert_eq!(resolve(), (Some((tail.start, 0)), tail.start + 1..tail.end));
+        });
+        list.close();
+        list.release();
+    }
+
     #[test]
     fn single_slots_are_taken_in_order_from_the_current_heap() {
         let mut slots = SingleSlots { heap: 4, remaining: 12..14 };

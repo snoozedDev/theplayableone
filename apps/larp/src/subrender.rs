@@ -1056,6 +1056,16 @@ mod tests {
     }
 
     #[test]
+    fn splits_are_off_unless_asked_for() {
+        for value in [None, Some(""), Some("0"), Some("off"), Some("2")] {
+            assert!(!split_opt_in(value), "{value:?}");
+        }
+        for value in ["1", "true", " On ", "yes"] {
+            assert!(split_opt_in(Some(value)), "{value:?}");
+        }
+    }
+
+    #[test]
     fn three_way_sync_defaults_to_past46_and_accepts_overrides() {
         assert_eq!(parse_three_way_sync(None), ThreeWaySync::Past46);
         assert_eq!(parse_three_way_sync(Some("")), ThreeWaySync::Past46);
@@ -2622,14 +2632,18 @@ fn lighting_boost_enabled() -> bool {
     })
 }
 
+/// Whether a phase is recorded in parts by several workers: only when asked
+/// for. In v0.7.6 the parts still draw wrong in the world: black squares in
+/// the sky with phase 11's (skuza-oss/vodka#3186), lit surfaces that turn
+/// unlit and back with both (#3203).
+fn split_opt_in(value: Option<&str>) -> bool {
+    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes"))
+}
+
 fn lighting_split_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        !matches!(
-            std::env::var("LARP_LIGHTING_SPLIT").ok().as_deref().map(str::trim),
-            Some("0" | "false" | "off" | "no")
-        )
-    })
+    // The tests cover the split paths.
+    *ON.get_or_init(|| cfg!(test) || split_opt_in(std::env::var("LARP_LIGHTING_SPLIT").ok().as_deref()))
 }
 
 fn lighting_split_3way_enabled() -> bool {
@@ -2668,12 +2682,8 @@ fn rt_phase_boost_enabled() -> bool {
 
 fn p11_split_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        !matches!(
-            std::env::var("LARP_P11_SPLIT").ok().as_deref().map(str::trim),
-            Some("0" | "false" | "off" | "no")
-        )
-    })
+    // The tests cover the split paths.
+    *ON.get_or_init(|| cfg!(test) || split_opt_in(std::env::var("LARP_P11_SPLIT").ok().as_deref()))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

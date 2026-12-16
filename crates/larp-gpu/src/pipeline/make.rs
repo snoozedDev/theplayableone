@@ -1173,7 +1173,7 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
         make_here(p);
     } else if p.made.get().is_none() {
         let _noted = crate::stall::doing(crate::stall::Doing::PipelineWait, frame);
-        wait_for_worker(p, frame, started, worker_wait_limit(p, startup));
+        wait_for_worker(p, frame, started, worker_wait_limit(p, startup, crate::host::on_wine()));
     }
     let waited = started.elapsed();
     crate::host::note_hitch_us(crate::host::HITCH_PSO_WAIT, waited.as_micros() as u64);
@@ -1243,9 +1243,13 @@ fn warning_due(elapsed: Duration, next: &mut Duration) -> bool {
     true
 }
 
-fn worker_wait_limit(p: &Pending, startup: bool) -> Option<Duration> {
+/// How long a draw or dispatch waits for `p`, `None` for as long as it
+/// takes. What the limit is for, Windows mapping NVIDIA's DXCache at the
+/// first compile in the world, does not happen on `wine`, and past it the
+/// work is dropped and results that last may stay wrong.
+fn worker_wait_limit(p: &Pending, startup: bool, wine: bool) -> Option<Duration> {
     // Missing a cull leaves indirect draws reading another frame's counts.
-    if startup || p.culls() {
+    if startup || wine || p.culls() {
         return None;
     }
     Some(Duration::from_secs(if p.lasting() { 10 } else { 4 }))
@@ -3716,7 +3720,8 @@ mod tests {
     #[test]
     fn world_wait_is_bounded_and_marks_slow() {
         let p = Arc::new(Pending::new(vec![test_shader("pixel", "0123456789abcdef")], None));
-        assert_eq!(worker_wait_limit(&p, false), Some(Duration::from_secs(4)));
+        assert_eq!(worker_wait_limit(&p, false, false), Some(Duration::from_secs(4)));
+        assert_eq!(worker_wait_limit(&p, false, true), None);
         let bound = Duration::from_millis(50);
         let started = Instant::now();
         wait_for_worker(&p, 42, started, Some(bound));
@@ -3731,7 +3736,8 @@ mod tests {
         assert!(p.made.get().is_none());
 
         let compute = Pending::new(vec![test_shader("compute", "0123456789abcdef")], None);
-        assert_eq!(worker_wait_limit(&compute, false), Some(Duration::from_secs(10)));
+        assert_eq!(worker_wait_limit(&compute, false, false), Some(Duration::from_secs(10)));
+        assert_eq!(worker_wait_limit(&compute, false, true), None);
         wait_for_worker(&compute, 44, Instant::now(), Some(Duration::ZERO));
         assert!(compute.slow.load(Ordering::Relaxed));
     }
@@ -3742,7 +3748,7 @@ mod tests {
             let mut shader = test_shader(stage, "0123456789abcdef");
             Arc::get_mut(&mut shader).unwrap().cull = true;
             let p = Pending::new(vec![shader], None);
-            assert_eq!(worker_wait_limit(&p, false), None);
+            assert_eq!(worker_wait_limit(&p, false, false), None);
         }
     }
 
@@ -3751,7 +3757,7 @@ mod tests {
         let p = Pending::new(Vec::new(), None);
         let phases = PhasePreloads::default();
         phases.during(|| {
-            let limit = worker_wait_limit(&p, phases.enabled(false));
+            let limit = worker_wait_limit(&p, phases.enabled(false), false);
             assert_eq!(limit, None);
             // The waiter must stay until publication, even after a spurious wake.
             std::thread::scope(|scope| {

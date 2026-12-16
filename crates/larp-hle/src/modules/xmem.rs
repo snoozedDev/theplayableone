@@ -31,9 +31,10 @@ use windows_sys::Win32::System::ProcessStatus::{
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 use windows_sys::core::BOOL;
 
+use super::smallblocks;
 use crate::{HleModule, hle_export};
 
-const MIB: usize = 1 << 20;
+pub(super) const MIB: usize = 1 << 20;
 
 /// Standard memory the title has handed to the system.
 static TRANSFERRED: AtomicUsize = AtomicUsize::new(0);
@@ -76,12 +77,14 @@ const PAGES_64K: u32 = PAGES_2M | PAGES_64K_BIT;
 /// adds GPU access bits (0x800-0x40000). Write-combining and uncached are
 /// dropped too: our GPU side reads this memory through the CPU.
 const HOST_PROTECTION: u32 = 0x1ff;
+/// Write-combining, in a protection.
+const WRITE_COMBINED: u32 = 0x400;
 /// XMem flags of memory both processors reach: all of ours.
 const GRAPHICS: u64 = 3;
 /// XMem flag bit of 32-bit graphics memory.
 const ADDRESS_32BIT: u64 = 4;
 /// The host's write watching (not in windows-sys' memory module).
-const MEM_WRITE_WATCH: u32 = 0x20_0000;
+pub(super) const MEM_WRITE_WATCH: u32 = 0x20_0000;
 /// With `MEM_RELEASE`: joins placeholders that lie side by side (not in
 /// windows-sys' memory module).
 const MEM_COALESCE_PLACEHOLDERS: u32 = 0x1;
@@ -133,7 +136,7 @@ pub fn reserve_low4g_cushion() {
     tracing::warn!("xmem: could not reserve low address space before device creation");
 }
 
-fn host_alloc(
+pub(super) fn host_alloc(
     base: *mut c_void,
     size: usize,
     kind: u32,
@@ -252,6 +255,14 @@ pub extern "system" fn XMemVirtualAlloc(
     }
     // Address requirements apply to reservations at an address of our choice.
     let constrained = base.is_null();
+    // Small blocks share reservations. Write-combined memory is left out:
+    // `larp_gpu` knows that heap by its reservation.
+    let small = constrained
+        && alignment != 0
+        && (1..=smallblocks::MOST).contains(&size)
+        && flags & ADDRESS_32BIT == 0
+        && kind & !(MEM_RESERVE | MEM_COMMIT) == 0
+        && asked_protect & WRITE_COMBINED == 0;
     if constrained {
         kind |= MEM_RESERVE;
         // The GPU side copies only the pages the title wrote since its last
@@ -261,19 +272,36 @@ pub extern "system" fn XMemVirtualAlloc(
             kind |= MEM_WRITE_WATCH;
         }
     }
-    let at = match allocate_with_cushion(&LOW4G_CUSHION, base, flags, || {
-        host_alloc(base, size, kind, protect, flags, alignment)
-    }) {
+    let placed = if small {
+        let asked = (asked_kind, flags, asked_protect);
+        smallblocks::alloc(size, kind & MEM_COMMIT != 0, protect, asked)
+    } else {
+        Ok(None)
+    };
+    let allocated = match placed {
+        Ok(Some(at)) => return at,
+        Ok(None) => allocate_with_cushion(&LOW4G_CUSHION, base, flags, || {
+            host_alloc(base, size, kind, protect, flags, alignment)
+        }),
+        Err(error) => Err(error),
+    };
+    let at = match allocated {
         Ok(at) => at,
         Err(error) => {
-            tracing::warn!(
-                size,
-                kind = format_args!("{kind:#x}"),
-                flags = format_args!("{flags:#x}"),
-                constrained,
-                error,
-                "XMemVirtualAlloc: failed"
-            );
+            // The title goes on asking for small blocks, dozens a second, once
+            // its range is full: said when the count of failures doubles.
+            let nth = if small { smallblocks::failed() } else { 1 };
+            if nth.is_power_of_two() {
+                tracing::warn!(
+                    size,
+                    kind = format_args!("{kind:#x}"),
+                    flags = format_args!("{flags:#x}"),
+                    constrained,
+                    error,
+                    nth,
+                    "XMemVirtualAlloc: failed"
+                );
+            }
             // SAFETY: restore the allocation error for the title after logging.
             unsafe { SetLastError(error) };
             return std::ptr::null_mut();

@@ -676,10 +676,11 @@ impl HostHeap {
         };
         // A slot never written is undefined: shaders reading one (a slot
         // the title wrote in a way we do not know, or a table entry no
-        // used-resource entry names) read a wild address. Every slot starts
-        // null instead.
+        // used-resource entry names) read a wild address. Every title slot
+        // starts null instead (for sampler heaps, leave the linear fallback
+        // slots in `count..size` intact).
         let started = std::time::Instant::now();
-        if let Err(e) = h.fill_null(kind, size) {
+        if let Err(e) = h.fill_null(kind, null_fill_count(sampler, count, size)) {
             tracing::warn!(error = %e, "host descriptor heap: its slots not made null");
         }
         tracing::debug!(ms = started.elapsed().as_millis(), "host descriptor heap: its slots made null");
@@ -697,14 +698,17 @@ impl HostHeap {
     /// Makes the first `total` slots null: one null slot in a CPU-side heap,
     /// doubled by copies to a block, the block copied over the heap.
     fn fill_null(&self, kind: D3D12_DESCRIPTOR_HEAP_TYPE, total: u32) -> windows::core::Result<()> {
-        const BLOCK: u32 = 1 << 16;
+        let block_size = null_fill_block_size(total);
+        if block_size == 0 {
+            return Ok(());
+        }
         let Some(host) = host() else { return Ok(()) };
         // SAFETY: plain heap creation and copies inside live heaps.
         unsafe {
             let block: ID3D12DescriptorHeap =
                 host.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                     Type: kind,
-                    NumDescriptors: BLOCK,
+                    NumDescriptors: block_size,
                     ..Default::default()
                 })?;
             let start = block.GetCPUDescriptorHandleForHeapStart();
@@ -717,14 +721,14 @@ impl HostHeap {
                 null_view(start);
             }
             let mut filled = 1;
-            while filled < BLOCK {
-                let n = filled.min(BLOCK - filled);
+            while filled < block_size {
+                let n = filled.min(block_size - filled);
                 host.device.CopyDescriptorsSimple(n, at(filled), start, kind);
                 filled += n;
             }
             let mut done = 0;
             while done < total {
-                let n = BLOCK.min(total - done);
+                let n = block_size.min(total - done);
                 host.device.CopyDescriptorsSimple(n, self.cpu(done), start, kind);
                 if let Some(shadow) = &self.shadow {
                     host.device.CopyDescriptorsSimple(n, shadow.at(done), start, kind);
@@ -740,6 +744,22 @@ impl HostHeap {
     fn null_sampler(&self, index: u32) {
         null_sampler(self.cpu(index));
     }
+}
+
+/// Number of initial slots `fill_null` makes null: a view heap's every slot;
+/// a sampler heap's title slots only, as `count..size` already holds the
+/// linear fallback samplers written when the heap is made.
+#[inline]
+fn null_fill_count(sampler: bool, count: u32, size: u32) -> u32 {
+    if sampler { count } else { size }
+}
+
+/// Staging block size for `fill_null`: at most 64K descriptors, and no more
+/// than the slots filled (a 2,048-slot sampler heap gets a 2,048-slot block,
+/// not a 64K one).
+#[inline]
+fn null_fill_block_size(total: u32) -> u32 {
+    total.min(1 << 16)
 }
 
 /// A plain point sampler at `at`.
@@ -5283,6 +5303,201 @@ mod tests {
         assert!(slots.take_kept(63, 66, 1, &bits, &kept).is_empty());
     }
 
+    /// Samples a small texture through every slot of the host heap behind a
+    /// title's 128 samplers, between two texels and at the second mip. The
+    /// title's slots start as the null point sampler, which reads only the
+    /// first mip; the ones past them filter linearly over every mip.
+    #[test]
+    #[ignore = "requires a D3D12 device; run alone"]
+    fn sampler_slots_past_the_titles_filter_linearly() {
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
+        use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
+        use windows::core::{Interface, s};
+
+        const TITLE: u32 = 128;
+
+        // The two columns of mip 0 are 0 and 1, and mip 1 is 0.25.
+        let fill = "RWTexture2D<float4> a : register(u1); RWTexture2D<float4> b : register(u2);
+            [numthreads(2, 2, 1)] void main(uint2 i : SV_DispatchThreadID) {
+                a[i] = float(i.x); b[uint2(0, 0)] = 0.25; }";
+        let read = "Texture2D<float4> t : register(t0); SamplerState s : register(s0);
+            RWByteAddressBuffer o : register(u0);
+            cbuffer C : register(b0) { uint at; };
+            float mip(float m) { return t.SampleLevel(s, float2(0.5, 0.25), m).x; }
+            [numthreads(1, 1, 1)] void main() { o.Store2(at * 8, asuint(float2(mip(0), mip(1)))); }";
+
+        let host = host().expect("a D3D12 device");
+        let device: ID3D12Device = host.device.cast().unwrap();
+        let samplers = HostHeap::new(true, TITLE).expect("a sampler heap");
+
+        let range = |kind, first, count| D3D12_DESCRIPTOR_RANGE {
+            RangeType: kind,
+            NumDescriptors: count,
+            BaseShaderRegister: first,
+            ..Default::default()
+        };
+        let ranges = [
+            range(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 0, 1),
+            range(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 2),
+            range(D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER, 0, 1),
+        ];
+        let parameter = |kind, anonymous| D3D12_ROOT_PARAMETER {
+            ParameterType: kind,
+            Anonymous: anonymous,
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        };
+        let table = |range: &D3D12_DESCRIPTOR_RANGE| {
+            let table = D3D12_ROOT_DESCRIPTOR_TABLE { NumDescriptorRanges: 1, pDescriptorRanges: range };
+            parameter(
+                D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+                D3D12_ROOT_PARAMETER_0 { DescriptorTable: table },
+            )
+        };
+        let constants = D3D12_ROOT_CONSTANTS { Num32BitValues: 1, ..Default::default() };
+        let parameters = [
+            table(&ranges[0]),
+            table(&ranges[1]),
+            table(&ranges[2]),
+            parameter(D3D12_ROOT_PARAMETER_TYPE_UAV, D3D12_ROOT_PARAMETER_0 { Descriptor: Default::default() }),
+            parameter(D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS, D3D12_ROOT_PARAMETER_0 { Constants: constants }),
+        ];
+        let signature = D3D12_ROOT_SIGNATURE_DESC {
+            NumParameters: parameters.len() as u32,
+            pParameters: parameters.as_ptr(),
+            ..Default::default()
+        };
+        let mut blob = None;
+        // SAFETY: the description and what it points to outlive the call; the blob is read inside its size.
+        let root: ID3D12RootSignature = unsafe {
+            D3D12SerializeRootSignature(&signature, D3D_ROOT_SIGNATURE_VERSION_1, &mut blob, None).unwrap();
+            let blob = blob.unwrap();
+            let bytes = std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
+            device.CreateRootSignature(0, bytes).unwrap()
+        };
+        let pipeline = |source: &str| -> ID3D12PipelineState {
+            let code = crate::host::compile(source, s!("main"), s!("cs_5_1")).expect("the test's shader");
+            let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                // SAFETY: borrows the live root signature for the call; the field drops nothing.
+                pRootSignature: unsafe { std::mem::transmute_copy(&root) },
+                CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+                ..Default::default()
+            };
+            // SAFETY: a valid description whose shader outlives the call.
+            unsafe { device.CreateComputePipelineState(&desc) }.unwrap()
+        };
+        let (fill, read) = (pipeline(fill), pipeline(read));
+
+        // SAFETY: plain creation; the three views and every sampler bound lie inside their heaps, the list's
+        // objects outlive the wait for the queue, and the read-back buffer is read inside its size after it.
+        let got = unsafe {
+            let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Width: 2,
+                Height: 2,
+                DepthOrArraySize: 1,
+                MipLevels: 2,
+                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                ..Default::default()
+            };
+            let mut texture: Option<ID3D12Resource> = None;
+            let state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+            device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut texture).unwrap();
+            let texture = texture.unwrap();
+
+            let desc = D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                NumDescriptors: 3,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                NodeMask: 0,
+            };
+            let views: ID3D12DescriptorHeap = device.CreateDescriptorHeap(&desc).unwrap();
+            let step = device.GetDescriptorHandleIncrementSize(desc.Type) as usize;
+            let cpu = views.GetCPUDescriptorHandleForHeapStart().ptr;
+            let gpu = views.GetGPUDescriptorHandleForHeapStart().ptr;
+            device.CreateShaderResourceView(&texture, None, D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu });
+            for mip in 0..2 {
+                let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                    Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                    ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+                    Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                        Texture2D: D3D12_TEX2D_UAV { MipSlice: mip, PlaneSlice: 0 },
+                    },
+                };
+                let at = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu + (1 + mip as usize) * step };
+                device.CreateUnorderedAccessView(&texture, None, Some(&desc), at);
+            }
+
+            let out = host.uav_buffer(crate::hostmem::Pool::Diagnostics, u64::from(SAMPLERS) * 8).unwrap();
+            let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() };
+            let desc = D3D12_RESOURCE_DESC { Flags: D3D12_RESOURCE_FLAG_NONE, ..out.GetDesc() };
+            let mut back: Option<ID3D12Resource> = None;
+            let state = D3D12_RESOURCE_STATE_COPY_DEST;
+            device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut back).unwrap();
+            let back = back.unwrap();
+
+            let direct = D3D12_COMMAND_LIST_TYPE_DIRECT;
+            let queue: ID3D12CommandQueue =
+                device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: direct, ..Default::default() }).unwrap();
+            let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(direct).unwrap();
+            let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, direct, &allocator, None).unwrap();
+            let sampler = |slot: u32| D3D12_GPU_DESCRIPTOR_HANDLE {
+                ptr: samplers.gpu + u64::from(slot) * u64::from(samplers.step),
+            };
+            list.SetDescriptorHeaps(&[Some(views.clone()), Some(samplers.heap.clone())]);
+            list.SetComputeRootSignature(&root);
+            list.SetComputeRootDescriptorTable(0, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: gpu });
+            list.SetComputeRootDescriptorTable(1, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: gpu + step as u64 });
+            list.SetComputeRootDescriptorTable(2, sampler(0));
+            list.SetComputeRootUnorderedAccessView(3, out.GetGPUVirtualAddress());
+            list.SetPipelineState(&fill);
+            list.Dispatch(1, 1, 1);
+            list.ResourceBarrier(&[crate::host::transition(
+                &texture,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+            )]);
+            list.SetPipelineState(&read);
+            for slot in 0..SAMPLERS {
+                list.SetComputeRootDescriptorTable(2, sampler(slot));
+                list.SetComputeRoot32BitConstant(4, slot, 0);
+                list.Dispatch(1, 1, 1);
+            }
+            list.ResourceBarrier(&[crate::host::transition(
+                &out,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            )]);
+            list.CopyResource(&back, &out);
+            list.Close().unwrap();
+            queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
+            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            let event = CreateEventW(None, false, false, None).unwrap();
+            queue.Signal(&fence, 1).unwrap();
+            fence.SetEventOnCompletion(1, event).unwrap();
+            WaitForSingleObject(event, INFINITE);
+            let _ = windows::Win32::Foundation::CloseHandle(event);
+            device.GetDeviceRemovedReason().expect("the device is still there");
+
+            let mut data = std::ptr::null_mut();
+            back.Map(0, None, Some(&mut data)).unwrap();
+            let got = std::slice::from_raw_parts(data.cast::<[f32; 2]>(), SAMPLERS as usize).to_vec();
+            back.Unmap(0, None);
+            got
+        };
+
+        let near = |got: &[f32; 2], want: [f32; 2]| (0..2).all(|i| (got[i] - want[i]).abs() < 0.01);
+        let (title, past) = got.split_at(TITLE as usize);
+        eprintln!("title slots {:?} to {:?}, past them {:?} to {:?}", title[0], title[127], past[0], past[1919]);
+        // Between texels 0 and 1 a point sampler takes the right one; its MaxLOD of 0 hides mip 1.
+        let wrong = title.iter().filter(|got| !near(got, [1.0, 1.0])).count();
+        assert_eq!(wrong, 0, "title slots that are not the null sampler");
+        let wrong = past.iter().filter(|got| !near(got, [0.5, 0.25])).count();
+        assert_eq!(wrong, 0, "of {} slots past the title's do not filter linearly", past.len());
+    }
+
     /// Views of 12-byte elements of every kind of copy with alias lines, at
     /// every start on 4 bytes of the first 192 KiB and a sample above, read
     /// back through a shader. The copy is written by a shader through its own
@@ -5616,5 +5831,17 @@ mod tests {
         // Second removal is a no-op.
         update_buffer_membership(&buffers, &changed, None, 7, false, None);
         assert!(changed.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn null_fill_bounds_preserve_sampler_fallbacks_and_cap_block() {
+        assert_eq!(null_fill_count(true, 128, 2048), 128);
+        assert_eq!(null_fill_count(true, 0, 2048), 0);
+        assert_eq!(null_fill_count(false, 1024, 131_072), 131_072);
+
+        assert_eq!(null_fill_block_size(0), 0);
+        assert_eq!(null_fill_block_size(128), 128);
+        assert_eq!(null_fill_block_size(2048), 2048);
+        assert_eq!(null_fill_block_size(1_000_000), 1 << 16);
     }
 }

@@ -3478,6 +3478,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             copy_positions.then_some(&ready.copies._pool),
         );
         let pre_barriers = pre_targets.map(pool_uav_barrier);
+        structure_copy_wait(l, crate::barriers::Wait::StructureCopyBefore);
         // SAFETY: an open list; both structures (and the process-lifetime positions pool)
         // live while the list holds them.
         l.flush_pending_barriers();
@@ -3511,6 +3512,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
                 l4.ResourceBarrier(&[pool_uav_barrier(&resource)]);
             }
         }
+        structure_copy_wait(l, crate::barriers::Wait::StructureCopyAfter);
         recording.attach(l);
         if let Some(n) = compact {
             C[C_COMPACTED].fetch_add(1, Ordering::Relaxed);
@@ -5536,6 +5538,19 @@ fn scoped_uav_barriers<'a>(resources: impl IntoIterator<Item = &'a ID3D12Resourc
     barriers
 }
 
+/// Records the wait `wait` on one side of a structure copy, under Wine only.
+/// vkd3d-proton turns the UAV barriers around the copy into a barrier on the
+/// build and trace stages. The Vulkan spec allows that, but on NVIDIA's
+/// driver it did not hold the copy back: loads that compact many structures
+/// faulted the card (an MMU fault at an address never mapped) until a barrier
+/// named the copy stage. On Windows the UAV barriers are enough, and nothing
+/// is recorded.
+fn structure_copy_wait(l: &HostList, wait: crate::barriers::Wait) {
+    if crate::host::on_wine() {
+        crate::barriers::wait(l, wait);
+    }
+}
+
 /// [`scoped_uav_barriers`], or the single global UAV barrier when no
 /// specific resource is known.
 fn uav_barriers_or_global<'a>(resources: impl IntoIterator<Item = &'a ID3D12Resource>) -> Vec<D3D12_RESOURCE_BARRIER> {
@@ -5620,6 +5635,159 @@ mod pre_copy_uav_targets_tests {
         // Same AS buffer and no positions copy: single barrier.
         let (targets, len) = pre_copy_uav_targets(1u32, 1, None);
         assert_eq!(&targets[..len], &[1]);
+    }
+}
+
+#[cfg(test)]
+mod structure_copy_wait_tests {
+    use super::*;
+
+    /// A structure of one triangle is built, cloned and compacted on one
+    /// list, each copy between the two waits [`copied`] records around its
+    /// own ([`structure_copy_wait`]; under Wine only, so on Windows this
+    /// runs the copies bare). The host must take the waits, the list must
+    /// run, and both copies must be structures: the compacted size the card
+    /// reports for the clone is the source's, and the compacted copy has one
+    /// that is no larger.
+    ///
+    /// This shows that the waits are valid where they are recorded and do
+    /// not disturb the copies. It does not show that a copy without them
+    /// faults: that took loads that compact many structures at once.
+    #[test]
+    #[ignore = "requires a D3D12 device with ray tracing; run alone"]
+    fn structure_copies_between_their_waits_run_on_the_card() {
+        use crate::barriers::Wait::{StructureCopyAfter, StructureCopyBefore};
+        let host = host().expect("a D3D12 device");
+        let device: ID3D12Device5 = host.device.cast().expect("a device with ray tracing");
+        let committed = |kind, size: u64, state| -> ID3D12Resource {
+            let heap = D3D12_HEAP_PROPERTIES { Type: kind, ..Default::default() };
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: size,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                ..Default::default()
+            };
+            let mut made: Option<ID3D12Resource> = None;
+            // SAFETY: plain creation of a buffer.
+            unsafe { device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut made) }
+                .expect("a buffer");
+            made.unwrap()
+        };
+        let corners: [f32; 9] = [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+        let vertices = committed(D3D12_HEAP_TYPE_UPLOAD, 256, D3D12_RESOURCE_STATE_GENERIC_READ);
+        // SAFETY: the mapping is as long as the buffer, which is longer than the corners.
+        unsafe {
+            let mut at = std::ptr::null_mut();
+            vertices.Map(0, None, Some(&mut at)).expect("the mapped vertices");
+            std::ptr::copy_nonoverlapping(corners.as_ptr(), at.cast::<f32>(), corners.len());
+            vertices.Unmap(0, None);
+        }
+        let geometry = D3D12_RAYTRACING_GEOMETRY_DESC {
+            Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
+            Flags: D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE,
+            Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 {
+                Triangles: D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC {
+                    VertexFormat: DXGI_FORMAT_R32G32B32_FLOAT,
+                    VertexCount: 3,
+                    VertexBuffer: D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE {
+                        // SAFETY: a plain query of a live buffer.
+                        StartAddress: unsafe { vertices.GetGPUVirtualAddress() },
+                        StrideInBytes: 12,
+                    },
+                    ..Default::default()
+                },
+            },
+        };
+        let inputs = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
+            Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL,
+            Flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_COMPACTION,
+            NumDescs: 1,
+            DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
+            Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 { pGeometryDescs: &geometry },
+        };
+        let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
+        // SAFETY: the inputs and their one description outlive the call.
+        unsafe { device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut info) };
+        assert!(info.ResultDataMaxSizeInBytes > 0, "the device sizes the structure");
+        let structure = || {
+            buffer(
+                info.ResultDataMaxSizeInBytes,
+                D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
+                "ray tracing structure",
+            )
+            .expect("a structure's buffer")
+        };
+        let (source, clone, compact) = (structure(), structure(), structure());
+        let scratch = buffer(info.ScratchDataSizeInBytes, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing scratch")
+            .expect("the scratch buffer");
+        // The three compacted sizes, a u64 each.
+        let sizes = buffer(24, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing sizes").expect("the sizes' buffer");
+        let back = committed(D3D12_HEAP_TYPE_READBACK, 256, D3D12_RESOURCE_STATE_COPY_DEST);
+
+        let list = host.new_list().expect("a list");
+        let l4: ID3D12GraphicsCommandList4 = list.list.cast().expect("a ray-tracing list");
+        // SAFETY: an open list of ours; every buffer lives until the list has run (`execute` waits), and each
+        // address lies in its buffer.
+        unsafe {
+            let (source_at, clone_at, compact_at) =
+                (source.GetGPUVirtualAddress(), clone.GetGPUVirtualAddress(), compact.GetGPUVirtualAddress());
+            let build = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
+                DestAccelerationStructureData: source_at,
+                Inputs: inputs,
+                SourceAccelerationStructureData: 0,
+                ScratchAccelerationStructureData: scratch.GetGPUVirtualAddress(),
+            };
+            l4.BuildRaytracingAccelerationStructure(&build, None);
+            // As `copied` records a copy: the wait before, the UAV barriers, the copy, the UAV barrier, the
+            // wait after.
+            for (to, to_at, from, from_at, how) in [
+                (&clone, clone_at, &source, source_at, D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_CLONE),
+                (&compact, compact_at, &clone, clone_at, D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT),
+            ] {
+                structure_copy_wait(&list, StructureCopyBefore);
+                l4.ResourceBarrier(&[pool_uav_barrier(from), pool_uav_barrier(to)]);
+                l4.CopyRaytracingAccelerationStructure(to_at, from_at, how);
+                l4.ResourceBarrier(&[pool_uav_barrier(to)]);
+                structure_copy_wait(&list, StructureCopyAfter);
+            }
+            let post = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
+                DestBuffer: sizes.GetGPUVirtualAddress(),
+                InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE,
+            };
+            l4.EmitRaytracingAccelerationStructurePostbuildInfo(&post, &[source_at, clone_at, compact_at]);
+            let read = transition(&sizes, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            l4.ResourceBarrier(&[read]);
+            l4.CopyBufferRegion(&back, 0, &sizes, 0, 24);
+        }
+        list.note_gpu_work();
+        list.close();
+        host.execute(&[&list]);
+        // SAFETY: a plain query.
+        unsafe { host.device.GetDeviceRemovedReason() }.expect("the device after the copies");
+
+        let mut got = [0u64; 3];
+        // SAFETY: the mapping is as long as the buffer, which holds the three sizes.
+        unsafe {
+            let mut at = std::ptr::null_mut();
+            back.Map(0, None, Some(&mut at)).expect("the mapped sizes");
+            std::ptr::copy_nonoverlapping(at.cast::<u64>(), got.as_mut_ptr(), got.len());
+            back.Unmap(0, None);
+        }
+        println!(
+            "under Wine: {}; structure of at most {} bytes; compacted sizes: source {}, clone {}, compacted copy {}",
+            crate::host::on_wine(),
+            info.ResultDataMaxSizeInBytes,
+            got[0],
+            got[1],
+            got[2]
+        );
+        assert!(got[0] > 0 && got[0] <= info.ResultDataMaxSizeInBytes, "the source's compacted size: {got:?}");
+        assert_eq!(got[1], got[0], "the clone is the source's twin: {got:?}");
+        assert!(got[2] > 0 && got[2] <= got[0], "the compacted copy is a structure no larger: {got:?}");
     }
 }
 
